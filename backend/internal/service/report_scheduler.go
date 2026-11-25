@@ -245,7 +245,7 @@ func (s *ReportSchedulerService) runOnce() {
 		// 由报告任务 worker 并发领取执行。这样即使本进程随后重启/预算耗尽，
 		// 未执行的用户仍在表里，下一轮自动继续（不再出现「没轮到就消失」）。
 		genCtx, genCancel := context.WithTimeout(ctx, reportSchedulerMaterializeTimeout)
-		result, err := s.reportService.MaterializeReportTasks(genCtx, d.reportType, ref, ReportTriggerScheduled, suppressDailyPush, true)
+		result, err := s.reportService.MaterializeReportTasks(genCtx, d.reportType, ref, ReportTriggerScheduled, suppressDailyPush, true, nil)
 		genCancel()
 		if err != nil {
 			logger.LegacyPrintf("service.report",

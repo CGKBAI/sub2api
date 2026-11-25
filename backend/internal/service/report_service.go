@@ -67,8 +67,26 @@ type ReportService struct {
 	settingRepo SettingRepository
 	llm         *reportLLMClient
 	feishu      *reportFeishuClient
-	// taskWorkerID 生成任务租约持有者标识（多实例下用于排查是谁在跑）。
+	// taskWorkerID 本实例标识（claimID 前缀，多实例下用于排查是谁在跑）。
 	taskWorkerID string
+}
+
+// newClaimID 生成一次任务领取的唯一标识（≤64 字符，匹配 lease_owner 列宽）。
+// 每次 claim 都不同：同一实例的调度器与手动补跑并发时也能被 fencing 区分，
+// 租约被抢占后旧 worker 的 Finish 不会覆盖新 worker 的结果。
+func (s *ReportService) newClaimID() string {
+	prefix := ""
+	if s != nil {
+		prefix = s.taskWorkerID
+	}
+	if len(prefix) > 8 {
+		prefix = prefix[:8]
+	}
+	id := uuid.NewString()
+	if prefix == "" {
+		return id
+	}
+	return prefix + "-" + id
 }
 
 // NewReportService 构造报告服务（兼容测试/旧调用，不含重试队列）。
@@ -330,7 +348,7 @@ func (s *ReportService) scheduleGenerationRetry(ctx context.Context, report *Rep
 	if permanent {
 		status = domain.ReportRetryStatusManualRepair
 	} else {
-		t := timezone.Now().Add(reportRetryInterval)
+		t := nextReportRetryAt(timezone.Now())
 		next = &t
 	}
 	task := &ReportRetryTask{
@@ -503,14 +521,20 @@ func belowDailyMinRequests(reportType string, trigger ReportTrigger, skipHoliday
 // 领取执行。进程重启、预算耗尽、某个用户卡住都不会让尾部用户凭空消失；
 // 未跑完的任务留在表里，下一轮（或管理端补跑）继续。
 func (s *ReportService) GenerateForAllUsers(ctx context.Context, reportType string, ref time.Time, trigger ReportTrigger, suppressAutoPush bool) (int, error) {
+	return s.GenerateForUsers(ctx, reportType, ref, trigger, suppressAutoPush, nil)
+}
+
+// GenerateForUsers 为指定用户（userIDs 为空时为本期所有活跃用户）生成报告。
+// 管理端「选择用户生成」传非空 userIDs。
+func (s *ReportService) GenerateForUsers(ctx context.Context, reportType string, ref time.Time, trigger ReportTrigger, suppressAutoPush bool, userIDs []int64) (int, error) {
 	if s == nil || s.reportRepo == nil {
 		return 0, errors.New("report repository not initialized")
 	}
 	if s.retryRepo == nil {
 		// 兼容测试/旧装配：没有任务表时退回串行逐用户生成。
-		return s.generateForAllUsersLegacy(ctx, reportType, ref, trigger, suppressAutoPush)
+		return s.generateForAllUsersLegacy(ctx, reportType, ref, trigger, suppressAutoPush, userIDs)
 	}
-	if _, err := s.MaterializeReportTasks(ctx, reportType, ref, trigger, suppressAutoPush, trigger == ReportTriggerScheduled); err != nil {
+	if _, err := s.MaterializeReportTasks(ctx, reportType, ref, trigger, suppressAutoPush, trigger == ReportTriggerScheduled, userIDs); err != nil {
 		return 0, err
 	}
 	result, err := s.RunGenerationTasks(ctx, reportTaskManualBudget, reportTaskConcurrency)
@@ -518,7 +542,7 @@ func (s *ReportService) GenerateForAllUsers(ctx context.Context, reportType stri
 }
 
 // generateForAllUsersLegacy 是无任务队列时的串行兜底路径。
-func (s *ReportService) generateForAllUsersLegacy(ctx context.Context, reportType string, ref time.Time, trigger ReportTrigger, suppressAutoPush bool) (int, error) {
+func (s *ReportService) generateForAllUsersLegacy(ctx context.Context, reportType string, ref time.Time, trigger ReportTrigger, suppressAutoPush bool, userIDs []int64) (int, error) {
 	cfg, cfgErr := s.GetReportConfig(ctx)
 	if cfgErr != nil {
 		logger.LegacyPrintf("service.report", "[Report] load config for batch %s: %v", reportType, cfgErr)
@@ -529,7 +553,7 @@ func (s *ReportService) generateForAllUsersLegacy(ctx context.Context, reportTyp
 		return 0, err
 	}
 
-	userIDs, err := s.reportRepo.ListActiveUserIDs(ctx, windows.Start, windows.End)
+	userIDs, err = s.resolveReportTargetUserIDs(ctx, userIDs, windows.Start, windows.End)
 	if err != nil {
 		return 0, err
 	}

@@ -65,6 +65,20 @@ type ReportPushDelivery struct {
 	// 推送重试状态（由 report_retry_tasks 补齐）：pending/manual_repair/空
 	RetryStatus string
 	NextRetryAt *time.Time
+	// 读取时计算的“是否仍属于推送目标”：群存在、启用、且报告作者仍是成员。
+	// 已删除/停用群、或用户已被移出群的历史投递 IsCurrent=false，
+	// 不参与 pushed_at / last_push_error 的判定，也不在用户端展示。
+	GroupExists  bool
+	GroupEnabled bool
+	IsCurrent    bool
+}
+
+// ReportActiveUser 是某周期内有用量的用户（管理端「选择用户生成」列表）。
+type ReportActiveUser struct {
+	UserID   int64
+	Username string
+	Email    string
+	Requests int64
 }
 
 // ReportStats 是 reports.stats 列的 JSON 结构：一个周期内的聚合统计。

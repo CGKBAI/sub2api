@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"time"
 
 	dbent "github.com/Wei-Shaw/sub2api/ent"
@@ -80,6 +81,8 @@ func (r *reportRetryRepository) UpsertGeneration(ctx context.Context, t *service
 			attempts = report_retry_tasks.attempts + 1,
 			last_error = EXCLUDED.last_error,
 			next_retry_at = EXCLUDED.next_retry_at,
+			lease_owner = '',
+			lease_until = NULL,
 			updated_at = NOW()
 		RETURNING `+reportRetryTaskColumns,
 		t.ReportID, t.UserID, t.ReportType, t.PeriodStart,
@@ -115,6 +118,8 @@ func (r *reportRetryRepository) UpsertPush(ctx context.Context, t *service.Repor
 			attempts = report_retry_tasks.attempts + 1,
 			last_error = EXCLUDED.last_error,
 			next_retry_at = EXCLUDED.next_retry_at,
+			lease_owner = '',
+			lease_until = NULL,
 			updated_at = NOW()
 		RETURNING `+reportRetryTaskColumns,
 		t.ReportID, t.UserID, t.ReportType, t.PeriodStart, t.GroupID,
@@ -187,7 +192,20 @@ func (r *reportRetryRepository) InsertCompleted(ctx context.Context, t *service.
 
 // ClaimGeneration 领取到期任务并写入租约。attempts 在「真正失败」时由
 // FinishGeneration 递增，预算取消等场景不计次。
+//
+// workerID 是本次领取的唯一 claimID：同一实例的两次并发领取也会拿到不同值，
+// 因此 Finish 时的 fencing 能区分「谁领的这一条」。
 func (r *reportRetryRepository) ClaimGeneration(ctx context.Context, workerID string, now time.Time, limit int, leaseTTL time.Duration) ([]service.ReportRetryTask, error) {
+	return r.claimTasks(ctx, domain.ReportRetryKindGeneration, workerID, now, limit, leaseTTL)
+}
+
+// ClaimPush 领取到期的 pending 推送任务，写入租约并返回。
+// 与 ClaimGeneration 同构：FOR UPDATE SKIP LOCKED 保证并发实例不会领到同一条。
+func (r *reportRetryRepository) ClaimPush(ctx context.Context, workerID string, now time.Time, limit int, leaseTTL time.Duration) ([]service.ReportRetryTask, error) {
+	return r.claimTasks(ctx, domain.ReportRetryKindPush, workerID, now, limit, leaseTTL)
+}
+
+func (r *reportRetryRepository) claimTasks(ctx context.Context, kind, claimID string, now time.Time, limit int, leaseTTL time.Duration) ([]service.ReportRetryTask, error) {
 	if limit <= 0 {
 		limit = 4
 	}
@@ -203,7 +221,7 @@ func (r *reportRetryRepository) ClaimGeneration(ctx context.Context, workerID st
 		    updated_at = NOW()
 		WHERE id IN (
 			SELECT id FROM report_retry_tasks
-			WHERE kind = 'generation'
+			WHERE kind = $5
 			  AND status = 'pending'
 			  AND (next_retry_at IS NULL OR next_retry_at <= $2::timestamptz)
 			  AND (lease_until IS NULL OR lease_until <= $2::timestamptz)
@@ -219,7 +237,7 @@ func (r *reportRetryRepository) ClaimGeneration(ctx context.Context, workerID st
 			FOR UPDATE SKIP LOCKED
 		)
 		RETURNING `+reportRetryTaskColumns,
-		workerID, now, leaseTTL.Milliseconds(), limit)
+		claimID, now, leaseTTL.Milliseconds(), limit, kind)
 	if err != nil {
 		return nil, err
 	}
@@ -237,25 +255,66 @@ func (r *reportRetryRepository) ClaimGeneration(ctx context.Context, workerID st
 }
 
 // FinishGeneration 写入结局并释放租约。consumeAttempt=true 时 attempts+1。
-func (r *reportRetryRepository) FinishGeneration(ctx context.Context, id int64, status, outcome, lastError string, nextRetryAt *time.Time, reportID int64, consumeAttempt bool) error {
+// claimID 非空时只更新仍由该 claim 持有的行；被抢占则返回 ErrReportTaskLeaseLost。
+func (r *reportRetryRepository) FinishGeneration(ctx context.Context, id int64, claimID, status, outcome, lastError string, nextRetryAt *time.Time, reportID int64, consumeAttempt bool) error {
 	if id <= 0 {
 		return nil
 	}
 	client := clientFromContext(ctx, r.client)
-	_, err := client.ExecContext(ctx, `
+	res, err := client.ExecContext(ctx, `
 		UPDATE report_retry_tasks
-		SET status = $2,
-		    outcome = $3,
-		    last_error = $4,
-		    next_retry_at = $5,
-		    report_id = COALESCE(NULLIF($6::bigint, 0), report_id),
+		SET status = $3,
+		    outcome = $4,
+		    last_error = $5,
+		    next_retry_at = $6,
+		    report_id = COALESCE(NULLIF($7::bigint, 0), report_id),
+		    attempts = attempts + CASE WHEN $8 THEN 1 ELSE 0 END,
+		    lease_owner = '',
+		    lease_until = NULL,
+		    updated_at = NOW()
+		WHERE id = $1 AND kind = 'generation' AND ($2 = '' OR lease_owner = $2)
+	`, id, claimID, status, outcome, lastError, nextRetryAt, reportID, consumeAttempt)
+	if err != nil {
+		return err
+	}
+	return ensureReportTaskFinished(res, id)
+}
+
+// FinishPush 写入推送任务结局并释放租约（语义同 FinishGeneration，无 reportID）。
+func (r *reportRetryRepository) FinishPush(ctx context.Context, id int64, claimID, status, outcome, lastError string, nextRetryAt *time.Time, consumeAttempt bool) error {
+	if id <= 0 {
+		return nil
+	}
+	client := clientFromContext(ctx, r.client)
+	res, err := client.ExecContext(ctx, `
+		UPDATE report_retry_tasks
+		SET status = $3,
+		    outcome = $4,
+		    last_error = $5,
+		    next_retry_at = $6,
 		    attempts = attempts + CASE WHEN $7 THEN 1 ELSE 0 END,
 		    lease_owner = '',
 		    lease_until = NULL,
 		    updated_at = NOW()
-		WHERE id = $1
-	`, id, status, outcome, lastError, nextRetryAt, reportID, consumeAttempt)
-	return err
+		WHERE id = $1 AND kind = 'push' AND ($2 = '' OR lease_owner = $2)
+	`, id, claimID, status, outcome, lastError, nextRetryAt, consumeAttempt)
+	if err != nil {
+		return err
+	}
+	return ensureReportTaskFinished(res, id)
+}
+
+// ensureReportTaskFinished 把「0 行受影响」翻译成租约已丢失，
+// 让调用方跳过日志/统计，而不是误以为写入成功。
+func ensureReportTaskFinished(res sql.Result, id int64) error {
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if affected == 0 {
+		return fmt.Errorf("%w: task=%d", service.ErrReportTaskLeaseLost, id)
+	}
+	return nil
 }
 
 // SummarizeByPeriod 汇总「每个用户最新一条任务」的状态（同一用户历史上可能有
@@ -403,35 +462,6 @@ func (r *reportRetryRepository) MarkDoneByPush(ctx context.Context, reportID, gr
 		  AND status IN ('pending', 'manual_repair')
 	`, reportID, groupID)
 	return err
-}
-
-func (r *reportRetryRepository) ListDue(ctx context.Context, kind string, now time.Time, limit int) ([]service.ReportRetryTask, error) {
-	if limit <= 0 {
-		limit = 50
-	}
-	client := clientFromContext(ctx, r.client)
-	rows, err := client.QueryContext(ctx, `
-		SELECT `+reportRetryTaskColumns+`
-		FROM report_retry_tasks
-		WHERE kind = $1 AND status = 'pending'
-		  AND next_retry_at IS NOT NULL AND next_retry_at <= $2
-		ORDER BY next_retry_at
-		LIMIT $3
-	`, kind, now, limit)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	out := make([]service.ReportRetryTask, 0, limit)
-	for rows.Next() {
-		t, err := scanReportRetryTask(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *t)
-	}
-	return out, rows.Err()
 }
 
 func (r *reportRetryRepository) ListActiveByReportIDs(ctx context.Context, reportIDs []int64) (map[int64][]service.ReportRetryTask, error) {

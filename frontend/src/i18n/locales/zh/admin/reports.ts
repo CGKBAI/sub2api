@@ -13,6 +13,8 @@ export default {
     },
     actions: {
       generateAll: '为所有活跃用户生成',
+      generateSelect: '选择用户',
+      generateSelectedDone: '已提交 {requested} 人，生成 {generated} 份',
       generating: '生成中…',
       generateFor: '为此人生成',
       retry: '重试',
@@ -30,6 +32,17 @@ export default {
         '开：日报=每个工作日、周报=本周最后一个工作日、月报=当月第一个工作日（出上月），自动规避法定节假日与周末（调休补班日照常）。关：日报=每天（仅当日请求超过 10 条的用户）、周报=固定周五、月报=每月最后一天出当月。 cron 只决定当天生成时刻（默认 19:00）',
       holidayToggled: '节假日感知已切换',
     },
+    generateSelect: {
+      title: '选择用户生成报告',
+      hint: '仅列出本期有用量的用户；已生成过的用户会重新生成并覆盖。',
+      searchPlaceholder: '搜索用户名 / 邮箱 / ID',
+      selectAll: '全选当前结果',
+      clearAll: '取消当前结果',
+      empty: '本期没有活跃用户',
+      selected: '已选 {count} 人',
+      requests: '{count} 次请求',
+      submit: '开始生成'
+    },
     stats: {
       requests: '请求',
       inputTokens: '输入 tokens',
@@ -46,6 +59,7 @@ export default {
       pushFailed: '推送失败',
       pushSuccessCount: '已推送 {ok}/{total} 群',
       pushPartial: '部分失败 {ok}/{total} 群',
+      pushStaleHistory: '另有 {count} 条历史群投递（已移除/停用），不计入状态',
       qualityWarn: '⚠️ 质量提示'
     },
     retry: {

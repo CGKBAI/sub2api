@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/domain"
@@ -28,11 +29,17 @@ var (
 
 	ErrReportFeishuNotConfigured = domain.ErrReportFeishuNotConfigured
 	ErrReportFeishuPushFailed    = domain.ErrReportFeishuPushFailed
+
+	// ErrReportTaskLeaseLost 表示写入结局时任务租约已不属于当前 claim：
+	// 任务已被其他 worker 重新领取（租约过期/进程卡顿），本次结果必须丢弃，
+	// 否则会覆盖新 worker 的状态（lost update）。
+	ErrReportTaskLeaseLost = errors.New("report task lease lost")
 )
 
 type Report = domain.Report
 
 type ReportStats = domain.ReportStats
+type ReportActiveUser = domain.ReportActiveUser
 
 // ReportListFilters 报告列表过滤条件。
 type ReportListFilters struct {
@@ -63,6 +70,10 @@ type ReportRepository interface {
 	FetchPromptSnapshots(ctx context.Context, userID int64, start, end time.Time, count int) ([]UserPromptSnippet, error)
 	// ListActiveUserIDs 列出时间窗内有用量的用户 ID。
 	ListActiveUserIDs(ctx context.Context, start, end time.Time) ([]int64, error)
+	// ListActiveUsers 列出时间窗内有用量的用户（带用户名/邮箱/请求数，供选择用户生成）。
+	ListActiveUsers(ctx context.Context, start, end time.Time) ([]ReportActiveUser, error)
+	// ListExistingUserIDs 返回 ids 中真实存在的用户 ID 集合（显式选人时校验）。
+	ListExistingUserIDs(ctx context.Context, ids []int64) (map[int64]struct{}, error)
 	// ListGeneratedUserIDs 列出该周期已有成功报告（status=done）的用户 ID，
 	// 用于批量生成「上账」时跳过已完成的人，避免重复烧 LLM。
 	ListGeneratedUserIDs(ctx context.Context, reportType string, periodStart time.Time) (map[int64]struct{}, error)
@@ -93,6 +104,11 @@ type ReportGroupRepository interface {
 	ListEnabledGroupsForUser(ctx context.Context, userID int64) ([]ReportFeishuGroup, error)
 	// UpsertDelivery 写入/更新报告×群组的最近一次投递结果。
 	UpsertDelivery(ctx context.Context, d *ReportPushDelivery) error
+	// FinalizeDelivery 在同一事务里写投递结果并重算报告推送状态（原子收尾）。
+	// expectedGroups>0 表示一轮多群推送的目标总数：未全部落库前不写 pushed_at。
+	FinalizeDelivery(ctx context.Context, d *ReportPushDelivery, userID int64, now time.Time, expectedGroups int) error
+	// RepairPushStates 对账补齐「当前群全成功但 pushed_at 为空」的报告，返回修复条数。
+	RepairPushStates(ctx context.Context, limit int) (int, error)
 	// ListDeliveriesByReportIDs 批量查询多份报告的投递结果（列表页避免 N+1）。
 	ListDeliveriesByReportIDs(ctx context.Context, reportIDs []int64) (map[int64][]ReportPushDelivery, error)
 }
@@ -120,10 +136,16 @@ type ReportRetryRepository interface {
 	InsertCompleted(ctx context.Context, t *ReportRetryTask) (created bool, err error)
 	// ClaimGeneration 领取到期的 pending 生成任务，写入租约并返回。
 	// 过期租约（进程崩溃）会被重新领取；并发实例靠 FOR UPDATE SKIP LOCKED 互斥。
+	// workerID 是本次领取的唯一 claimID（含实例前缀），用于 Finish 时的 fencing。
 	ClaimGeneration(ctx context.Context, workerID string, now time.Time, limit int, leaseTTL time.Duration) ([]ReportRetryTask, error)
+	// ClaimPush 领取到期的 pending 推送任务，写入租约并返回（与 ClaimGeneration 同构）。
+	ClaimPush(ctx context.Context, workerID string, now time.Time, limit int, leaseTTL time.Duration) ([]ReportRetryTask, error)
 	// FinishGeneration 写入任务结局并释放租约。nextRetryAt 为空表示不再重试。
 	// consumeAttempt=true 时 attempts+1（真实失败计一次），预算取消等场景传 false。
-	FinishGeneration(ctx context.Context, id int64, status, outcome, lastError string, nextRetryAt *time.Time, reportID int64, consumeAttempt bool) error
+	// claimID 非空时校验租约归属，不匹配返回 ErrReportTaskLeaseLost 且不改库。
+	FinishGeneration(ctx context.Context, id int64, claimID, status, outcome, lastError string, nextRetryAt *time.Time, reportID int64, consumeAttempt bool) error
+	// FinishPush 写入推送任务结局并释放租约（语义同 FinishGeneration）。
+	FinishPush(ctx context.Context, id int64, claimID, status, outcome, lastError string, nextRetryAt *time.Time, consumeAttempt bool) error
 	// SummarizeByPeriod 汇总某周期内「每个用户最新一条任务」的状态分布。
 	SummarizeByPeriod(ctx context.Context, reportType string, periodStart time.Time, now time.Time) (ReportTaskSummary, error)
 	// ListByPeriod 列出某周期内最新任务处于指定状态的用户（管理端展开未完成名单）。
@@ -135,8 +157,6 @@ type ReportRetryRepository interface {
 	MarkDone(ctx context.Context, id int64) error
 	MarkDoneByGeneration(ctx context.Context, userID int64, reportType string, periodStart time.Time) error
 	MarkDoneByPush(ctx context.Context, reportID, groupID int64) error
-	// ListDue 返回到期且 status=pending 的任务（推送重试使用）。
-	ListDue(ctx context.Context, kind string, now time.Time, limit int) ([]ReportRetryTask, error)
 	// ListActiveByReportIDs 批量查询报告当前未结束的任务（列表展示用）。
 	ListActiveByReportIDs(ctx context.Context, reportIDs []int64) (map[int64][]ReportRetryTask, error)
 	// GetByID 读取单个任务（重试调度用）。

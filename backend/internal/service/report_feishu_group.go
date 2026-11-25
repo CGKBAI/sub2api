@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math/rand"
 	"strings"
 	"sync"
 	"time"
@@ -22,7 +23,17 @@ const (
 	reportFeishuDeliveryTimeout = 5 * time.Second
 	// reportRetryInterval 生成/推送失败后的重试间隔。
 	reportRetryInterval = 30 * time.Minute
+	// reportRetryJitter 重试时间的随机抖动范围：实际间隔为 30min ± 5min。
+	// 一次上游故障会让几百个任务同时到期，抖动能把它们摊开，避免整点惊群。
+	reportRetryJitter = 5 * time.Minute
 )
+
+// nextReportRetryAt 返回带随机抖动的下次重试时间（30min ± 5min）。
+// 用 math/rand 的全局源即可（Go 1.20+ 自动播种），抖动不需要密码学强度。
+func nextReportRetryAt(now time.Time) time.Time {
+	jitter := time.Duration(rand.Int63n(int64(2*reportRetryJitter))) - reportRetryJitter
+	return now.Add(reportRetryInterval + jitter)
+}
 
 // ListFeishuGroups 列出全部报告群组（管理端）。
 func (s *ReportService) ListFeishuGroups(ctx context.Context) ([]ReportFeishuGroup, error) {
@@ -243,6 +254,9 @@ func (s *ReportService) pushReportToGroups(ctx context.Context, cfg *ReportLLMCo
 			return 0, 0, derr
 		}
 		for _, d := range deliveries[report.ID] {
+			if !d.IsCurrent {
+				continue
+			}
 			if d.Status != domain.ReportPushStatusSuccess {
 				continue
 			}
@@ -273,7 +287,7 @@ func (s *ReportService) pushReportToGroups(ctx context.Context, cfg *ReportLLMCo
 		if onlyMissing {
 			if _, ok := successWebhooks[url]; ok && url != "" {
 				// 同一个 webhook（同一个群）已经成功过：不再重发，但把该群标记成功。
-				d := s.recordDelivery(report.ID, g, nil)
+				d := s.recordDelivery(report, g, nil, len(groups))
 				report.PushDeliveries = append(report.PushDeliveries, d)
 				s.markPushTaskDone(report.ID, g.ID)
 				success++
@@ -282,7 +296,7 @@ func (s *ReportService) pushReportToGroups(ctx context.Context, cfg *ReportLLMCo
 		}
 		if url == "" {
 			// 没有 webhook 的群直接失败落库，避免整次推送被一个坏配置拖垮
-			d := s.recordDeliveryWithRetry(report, g, domain.ErrReportFeishuNotConfigured, autoRetry)
+			d := s.recordDeliveryWithRetry(report, g, domain.ErrReportFeishuNotConfigured, autoRetry, len(groups))
 			report.PushDeliveries = append(report.PushDeliveries, d)
 			failed++
 			failures = append(failures, fmt.Sprintf("%s（%s）", g.Name, domain.ErrReportFeishuNotConfigured.Error()))
@@ -296,13 +310,12 @@ func (s *ReportService) pushReportToGroups(ctx context.Context, cfg *ReportLLMCo
 	}
 
 	if len(order) == 0 {
+		s.refreshReportPushState(ctx, report)
 		if failed == 0 {
-			s.markPushResult(report, nil)
 			return success, 0, nil
 		}
 		aggErr := fmt.Errorf("%w: %d groups failed: %s",
 			domain.ErrReportFeishuPushFailed, failed, strings.Join(failures, "；"))
-		s.markPushResult(report, aggErr)
 		return success, failed, aggErr
 	}
 
@@ -342,7 +355,7 @@ func (s *ReportService) pushReportToGroups(ctx context.Context, cfg *ReportLLMCo
 
 	for res := range results {
 		for _, g := range res.target.groups {
-			d := s.recordDeliveryWithRetry(report, g, res.err, autoRetry)
+			d := s.recordDeliveryWithRetry(report, g, res.err, autoRetry, len(groups))
 			report.PushDeliveries = append(report.PushDeliveries, d)
 			if res.err != nil {
 				failed++
@@ -353,13 +366,15 @@ func (s *ReportService) pushReportToGroups(ctx context.Context, cfg *ReportLLMCo
 		}
 	}
 
+	// 状态以数据库里「当前群」的投递结果为准，不再用本次循环的本地计数，
+	// 避免已移除群的历史失败拖累最终状态。
+	s.refreshReportPushState(ctx, report)
+
 	if failed == 0 {
-		s.markPushResult(report, nil)
 		return success, 0, nil
 	}
 	aggErr := fmt.Errorf("%w: %d/%d groups failed: %s",
 		domain.ErrReportFeishuPushFailed, failed, success+failed, strings.Join(failures, "；"))
-	s.markPushResult(report, aggErr)
 	return success, failed, aggErr
 }
 
@@ -370,7 +385,7 @@ func (s *ReportService) pushReportToGroup(ctx context.Context, cfg *ReportLLMCon
 	}
 	url := strings.TrimSpace(g.WebhookURL)
 	if url == "" {
-		s.recordDeliveryWithRetry(report, g, domain.ErrReportFeishuNotConfigured, autoRetry)
+		s.recordDeliveryWithRetry(report, g, domain.ErrReportFeishuNotConfigured, autoRetry, 0)
 		s.refreshReportPushState(ctx, report)
 		return domain.ErrReportFeishuNotConfigured
 	}
@@ -381,15 +396,16 @@ func (s *ReportService) pushReportToGroup(ctx context.Context, cfg *ReportLLMCon
 	pushCtx, cancel := context.WithTimeout(ctx, reportFeishuPushTimeout)
 	defer cancel()
 	err := s.feishu.PushReportCard(pushCtx, &cfgClone, report)
-	s.recordDeliveryWithRetry(report, g, err, autoRetry)
+	s.recordDeliveryWithRetry(report, g, err, autoRetry, 0)
 	s.refreshReportPushState(ctx, report)
 	return err
 }
 
-// recordDelivery 写入单个群组的投递结果（独立 Background ctx，避免推送 ctx 取消丢状态）。
-func (s *ReportService) recordDelivery(reportID int64, g ReportFeishuGroup, pushErr error) ReportPushDelivery {
+// recordDelivery 写入单个群组的投递结果，并在同一事务里重算报告推送状态。
+// 使用独立 Background ctx，避免推送 ctx 取消丢状态。
+func (s *ReportService) recordDelivery(report *Report, g ReportFeishuGroup, pushErr error, expectedGroups int) ReportPushDelivery {
 	d := ReportPushDelivery{
-		ReportID:    reportID,
+		ReportID:    report.ID,
 		GroupID:     g.ID,
 		GroupName:   g.Name,
 		Status:      domain.ReportPushStatusSuccess,
@@ -401,15 +417,15 @@ func (s *ReportService) recordDelivery(reportID int64, g ReportFeishuGroup, push
 	}
 	recordCtx, cancel := context.WithTimeout(context.Background(), reportFeishuDeliveryTimeout)
 	defer cancel()
-	if err := s.groupRepo.UpsertDelivery(recordCtx, &d); err != nil {
-		logger.LegacyPrintf("service.report", "[ReportFeishu] record delivery report=%d group=%d: %v", reportID, g.ID, err)
+	if err := s.groupRepo.FinalizeDelivery(recordCtx, &d, report.UserID, d.AttemptedAt, expectedGroups); err != nil {
+		logger.LegacyPrintf("service.report", "[ReportFeishu] record delivery report=%d group=%d: %v", report.ID, g.ID, err)
 	}
 	return d
 }
 
 // recordDeliveryWithRetry 记录投递结果，并在失败时写入/推进重试任务。
-func (s *ReportService) recordDeliveryWithRetry(report *Report, g ReportFeishuGroup, pushErr error, autoRetry bool) ReportPushDelivery {
-	d := s.recordDelivery(report.ID, g, pushErr)
+func (s *ReportService) recordDeliveryWithRetry(report *Report, g ReportFeishuGroup, pushErr error, autoRetry bool, expectedGroups int) ReportPushDelivery {
+	d := s.recordDelivery(report, g, pushErr, expectedGroups)
 	if pushErr == nil {
 		s.markPushTaskDone(report.ID, g.ID)
 		return d
@@ -431,7 +447,7 @@ func (s *ReportService) schedulePushRetry(report *Report, g ReportFeishuGroup, p
 	if permanent {
 		status = domain.ReportRetryStatusManualRepair
 	} else {
-		t := timezone.Now().Add(reportRetryInterval)
+		t := nextReportRetryAt(timezone.Now())
 		next = &t
 	}
 	task := &ReportRetryTask{
@@ -463,7 +479,8 @@ func (s *ReportService) markPushTaskDone(reportID, groupID int64) {
 	}
 }
 
-// refreshReportPushState 根据全部群投递结果更新 reports.pushed_at / last_push_error。
+// refreshReportPushState 根据「当前推送目标」的投递结果更新 reports.pushed_at / last_push_error。
+// 已删除/停用群、或用户已被移出群的历史投递不参与判定，避免旧失败长期卡住状态。
 func (s *ReportService) refreshReportPushState(ctx context.Context, report *Report) {
 	if s == nil || s.groupRepo == nil || report == nil || report.ID <= 0 {
 		return
@@ -473,21 +490,26 @@ func (s *ReportService) refreshReportPushState(ctx context.Context, report *Repo
 		return
 	}
 	list := deliveries[report.ID]
-	if len(list) == 0 {
-		return
-	}
 	failures := make([]string, 0, len(list))
+	total := 0
 	for _, d := range list {
+		if !d.IsCurrent {
+			continue
+		}
+		total++
 		if d.Status != domain.ReportPushStatusSuccess {
 			failures = append(failures, fmt.Sprintf("%s（%s）", d.GroupName, d.Error))
 		}
+	}
+	if total == 0 {
+		return
 	}
 	if len(failures) == 0 {
 		s.markPushResult(report, nil)
 		return
 	}
 	aggErr := fmt.Errorf("%w: %d/%d groups failed: %s",
-		domain.ErrReportFeishuPushFailed, len(failures), len(list), strings.Join(failures, "；"))
+		domain.ErrReportFeishuPushFailed, len(failures), total, strings.Join(failures, "；"))
 	s.markPushResult(report, aggErr)
 }
 

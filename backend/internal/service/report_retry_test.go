@@ -39,9 +39,6 @@ func (f *fakeRetryRepo) MarkDoneByGeneration(context.Context, int64, string, tim
 	return nil
 }
 func (f *fakeRetryRepo) MarkDoneByPush(context.Context, int64, int64) error { return nil }
-func (f *fakeRetryRepo) ListDue(context.Context, string, time.Time, int) ([]ReportRetryTask, error) {
-	return nil, nil
-}
 func (f *fakeRetryRepo) ListActiveByReportIDs(context.Context, []int64) (map[int64][]ReportRetryTask, error) {
 	return nil, nil
 }
@@ -138,8 +135,8 @@ func TestSchedulePushRetryWritesPendingOrManualRepair(t *testing.T) {
 	if len(repo.push) != 1 || repo.push[0].Status != domain.ReportRetryStatusPending {
 		t.Fatalf("transient push task = %+v", repo.push)
 	}
-	if repo.push[0].NextRetryAt == nil || repo.push[0].NextRetryAt.Sub(time.Now()) < 25*time.Minute {
-		t.Fatalf("next retry = %v, want ~30m", repo.push[0].NextRetryAt)
+	if repo.push[0].NextRetryAt == nil || repo.push[0].NextRetryAt.Sub(time.Now()) < 24*time.Minute {
+		t.Fatalf("next retry = %v, want ~30m (30±5m)", repo.push[0].NextRetryAt)
 	}
 
 	svc.schedulePushRetry(report, group, newReportFeishuError(404, 0, "not found"))
@@ -178,4 +175,56 @@ func TestScheduleGenerationRetryRespectsAutoPush(t *testing.T) {
 	if len(repo.generation) != 2 || repo.generation[1].Status != domain.ReportRetryStatusManualRepair || repo.generation[1].AutoPush {
 		t.Fatalf("permanent task = %+v", repo.generation[1])
 	}
+}
+
+func TestNextReportRetryAtHasJitter(t *testing.T) {
+	now := time.Now()
+	seen := map[time.Duration]struct{}{}
+	for i := 0; i < 100; i++ {
+		d := nextReportRetryAt(now).Sub(now)
+		if d < reportRetryInterval-reportRetryJitter || d >= reportRetryInterval+reportRetryJitter {
+			t.Fatalf("jitter out of range: %v (want 25m..35m)", d)
+		}
+		seen[d] = struct{}{}
+	}
+	if len(seen) < 10 {
+		t.Fatalf("jitter produced only %d distinct values, want spread", len(seen))
+	}
+}
+
+func TestPlanPushFailure(t *testing.T) {
+	now := time.Now()
+	transient := newReportFeishuError(500, 0, "server error")
+	permanent := newReportFeishuError(404, 0, "webhook not found")
+
+	t.Run("canceled does not consume attempt", func(t *testing.T) {
+		status, _, next, consume := planPushFailure(ReportRetryTask{Attempts: 3}, transient, true, now)
+		if status != domain.ReportRetryStatusPending || consume || next == nil || next.Sub(now) > 2*time.Minute {
+			t.Fatalf("status=%s consume=%v next=%v", status, consume, next)
+		}
+	})
+
+	t.Run("permanent goes manual repair", func(t *testing.T) {
+		status, outcome, next, _ := planPushFailure(ReportRetryTask{Attempts: 1}, permanent, false, now)
+		if status != domain.ReportRetryStatusManualRepair || outcome != domain.ReportTaskOutcomePermanent || next != nil {
+			t.Fatalf("status=%s outcome=%s next=%v", status, outcome, next)
+		}
+	})
+
+	t.Run("exhausted attempts mark failed", func(t *testing.T) {
+		status, outcome, next, _ := planPushFailure(ReportRetryTask{Attempts: reportPushMaxAttempts - 1}, transient, false, now)
+		if status != domain.ReportRetryStatusFailed || outcome != domain.ReportTaskOutcomeAttempts || next != nil {
+			t.Fatalf("status=%s outcome=%s next=%v", status, outcome, next)
+		}
+	})
+
+	t.Run("transient retries with jitter", func(t *testing.T) {
+		status, _, next, consume := planPushFailure(ReportRetryTask{Attempts: 0}, transient, false, now)
+		if status != domain.ReportRetryStatusPending || !consume || next == nil {
+			t.Fatalf("status=%s consume=%v next=%v", status, consume, next)
+		}
+		if d := next.Sub(now); d < reportRetryInterval-reportRetryJitter || d >= reportRetryInterval+reportRetryJitter {
+			t.Fatalf("next retry = %v, want 30±5m", d)
+		}
+	})
 }

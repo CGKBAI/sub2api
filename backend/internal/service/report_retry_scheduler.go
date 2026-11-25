@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"sync"
 	"time"
@@ -19,10 +20,19 @@ const (
 	reportRetrySchedulerLockTTL       = 5 * time.Minute
 	reportRetrySchedulerLockRenew     = 90 * time.Second
 	reportRetrySchedulerTick          = 1 * time.Minute
-	reportRetrySchedulerBatch         = 50
 	reportRetrySchedulerJobTimeout    = 5 * time.Minute
+	// reportRetrySchedulerPushLease 推送任务租约，必须覆盖单条推送的最长耗时（5 分钟）。
+	// 租约到期后任务才能被重新领取，因此宁长勿短。
+	reportRetrySchedulerPushLease = 6 * time.Minute
+	// reportRetrySchedulerPushClaim 每次领取条数。推送是顺序执行，逐条领取能让每条
+	// 任务的租约从「即将执行」才开始计时，不会因为排队而提前过期。
+	reportRetrySchedulerPushClaim = 1
 	// reportRetrySchedulerRunBudget 单轮总预算：要覆盖生成任务（8 分钟）与推送重试。
 	reportRetrySchedulerRunBudget = 12 * time.Minute
+	// reportPushReconcileInterval 推送状态对账间隔：补齐「当前群全成功但 pushed_at 为空」。
+	reportPushReconcileInterval = 10 * time.Minute
+	// reportPushReconcileLimit 单次对账最多修复的报告数，避免长事务。
+	reportPushReconcileLimit = 200
 )
 
 var reportRetrySchedulerReleaseScript = redis.NewScript(`
@@ -56,6 +66,9 @@ type ReportRetrySchedulerService struct {
 	stopCtx    context.Context
 	stop       context.CancelFunc
 	wg         sync.WaitGroup
+
+	// lastPushReconcile 只在 leader 的 run 协程里读写，无需加锁。
+	lastPushReconcile time.Time
 }
 
 // NewReportRetrySchedulerService 构造重试调度器。
@@ -140,7 +153,6 @@ func (s *ReportRetrySchedulerService) runOnce() {
 	stopRenew := s.startLockRenewer()
 	defer stopRenew()
 
-	now := timezone.Now()
 	// 生成任务（首次尝试 + 失败重试统一走任务表）：带租约并发领取，
 	// 单个任务失败/卡住不影响其他人；本轮预算用尽后剩余任务保持 pending。
 	if result, genErr := s.reportService.RunGenerationTasks(ctx, reportTaskWorkerBudget, reportTaskConcurrency); genErr != nil {
@@ -150,54 +162,112 @@ func (s *ReportRetrySchedulerService) runOnce() {
 			"[ReportRetry] generation tasks processed=%d generated=%d skipped=%d failed=%d manual=%d rescheduled=%d",
 			result.Processed, result.Generated, result.Skipped, result.Failed, result.ManualRepair, result.Rescheduled)
 	}
-	if tasks, err := s.retryRepo.ListDue(ctx, domain.ReportRetryKindPush, now, reportRetrySchedulerBatch); err != nil {
-		logger.LegacyPrintf("service.report", "[ReportRetry] list due push tasks: %v", err)
-	} else {
+	s.drainPushTasks(ctx, cfg)
+	s.reconcilePushStates(ctx)
+}
+
+// reconcilePushStates 定期对账：所有当前群都成功、但 pushed_at 仍为空的报告，
+// 直接把 pushed_at 补上。用于清理历史崩溃遗留的数据，也兜住极端并发窗口。
+func (s *ReportRetrySchedulerService) reconcilePushStates(ctx context.Context) {
+	if s == nil || s.reportService == nil || s.reportService.groupRepo == nil {
+		return
+	}
+	now := timezone.Now()
+	if !s.lastPushReconcile.IsZero() && now.Sub(s.lastPushReconcile) < reportPushReconcileInterval {
+		return
+	}
+	s.lastPushReconcile = now
+	repaired, err := s.reportService.groupRepo.RepairPushStates(ctx, reportPushReconcileLimit)
+	if err != nil {
+		logger.LegacyPrintf("service.report", "[ReportReconcile] repair push states: %v", err)
+		return
+	}
+	if repaired > 0 {
+		logger.LegacyPrintf("service.report", "[ReportReconcile] repaired=%d push states", repaired)
+	}
+}
+
+// drainPushTasks 逐条领取到期推送任务并执行，直到没有到期任务或本轮预算耗尽。
+//
+// 与生成任务一样走「claim → 执行 → 写结局」：任务行带 lease_owner/lease_until，
+// 领取用 FOR UPDATE SKIP LOCKED，因此即使 leader 锁边界失效、出现两个扫描者，
+// 同一行也不会被两边同时领走。
+func (s *ReportRetrySchedulerService) drainPushTasks(ctx context.Context, cfg *ReportLLMConfig) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		tasks, err := s.retryRepo.ClaimPush(ctx, s.reportService.newClaimID(), timezone.Now(),
+			reportRetrySchedulerPushClaim, reportRetrySchedulerPushLease)
+		if err != nil {
+			logger.LegacyPrintf("service.report", "[ReportRetry] claim push tasks: %v", err)
+			return
+		}
+		if len(tasks) == 0 {
+			return
+		}
 		for _, task := range tasks {
-			s.processPushTask(ctx, task, cfg)
+			s.processPushTask(ctx, cfg, task)
 		}
 	}
 }
 
-func (s *ReportRetrySchedulerService) processPushTask(ctx context.Context, task ReportRetryTask, cfg *ReportLLMConfig) {
+func (s *ReportRetrySchedulerService) processPushTask(ctx context.Context, cfg *ReportLLMConfig, task ReportRetryTask) {
+	// 写结局用独立 ctx：推送 ctx 被取消时也要把「重新排队」落库，避免任务卡到租约过期。
+	finish := func(status, outcome, lastErr string, next *time.Time, consume bool) {
+		if err := s.retryRepo.FinishPush(context.Background(), task.ID, task.LeaseOwner,
+			status, outcome, truncateReportError(lastErr), next, consume); err != nil {
+			if errors.Is(err, ErrReportTaskLeaseLost) {
+				logger.LegacyPrintf("service.report",
+					"[ReportRetry] push task=%d lease lost (owner=%s), result dropped", task.ID, task.LeaseOwner)
+				return
+			}
+			logger.LegacyPrintf("service.report", "[ReportRetry] finish push task=%d status=%s: %v", task.ID, status, err)
+		}
+	}
+	done := func() { finish(domain.ReportRetryStatusDone, "", "", nil, false) }
+
 	if task.ReportID <= 0 || task.GroupID <= 0 {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		done()
 		return
 	}
 	report, err := s.reportService.GetReport(ctx, task.ReportID)
 	if err != nil || report == nil || report.Status != domain.ReportStatusDone {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		done()
 		return
 	}
 	if report.PushedAt != nil {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		done()
 		return
 	}
 	if cfg == nil || !cfg.FeishuEnabled {
 		// 总开关关闭：暂停，等下次扫描；不标记 done，避免重新开启后丢失补发。
-		next := timezone.Now().Add(reportRetryInterval)
-		updated := task
-		updated.NextRetryAt = &next
-		_, _ = s.retryRepo.UpsertPush(ctx, &updated)
+		next := nextReportRetryAt(timezone.Now())
+		finish(domain.ReportRetryStatusPending, "", "feishu disabled", &next, false)
 		return
 	}
 	if !reportTypePushEnabled(cfg, report.Type) {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		done()
 		return
 	}
 	optIn, err := s.reportService.reportRepo.IsReportPushEnabled(ctx, report.UserID)
 	if err != nil || !optIn {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		done()
 		return
 	}
 	group, err := s.reportService.groupRepo.GetGroup(ctx, task.GroupID)
 	if err != nil || group == nil || !group.Enabled {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		// 群已删除/停用：该群不再是推送目标，任务结束；
+		// 同时重算一次状态，让「最后一个失败群被移除」后 pushed_at 能补上。
+		done()
+		s.reportService.refreshReportPushState(ctx, report)
 		return
 	}
 	groups, err := s.reportService.groupRepo.ListEnabledGroupsForUser(ctx, report.UserID)
 	if err != nil {
-		s.reschedulePush(ctx, task, err)
+		// 查库失败不算任务失败：不消耗 attempts，稍后重排。
+		next := nextReportRetryAt(timezone.Now())
+		finish(domain.ReportRetryStatusPending, "", err.Error(), &next, false)
 		return
 	}
 	found := false
@@ -208,40 +278,61 @@ func (s *ReportRetrySchedulerService) processPushTask(ctx context.Context, task 
 		}
 	}
 	if !found {
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		// 用户已被移出该群：任务结束，并按当前群重算状态。
+		done()
+		s.reportService.refreshReportPushState(ctx, report)
 		return
 	}
 	// 同一 webhook 已经被成功投递过：只把该群标记成功，不重复发卡片。
 	if s.webhookAlreadySucceeded(ctx, report.ID, *group) {
-		_ = s.reportService.groupRepo.UpsertDelivery(context.Background(), &ReportPushDelivery{
+		_ = s.reportService.groupRepo.FinalizeDelivery(context.Background(), &ReportPushDelivery{
 			ReportID:    report.ID,
 			GroupID:     group.ID,
 			GroupName:   group.Name,
 			Status:      domain.ReportPushStatusSuccess,
 			AttemptedAt: timezone.Now(),
-		})
-		_ = s.retryRepo.MarkDone(context.Background(), task.ID)
+		}, report.UserID, timezone.Now(), 0)
+		done()
 		s.reportService.refreshReportPushState(ctx, report)
 		return
 	}
 
 	jobCtx, cancel := context.WithTimeout(ctx, reportRetrySchedulerJobTimeout)
 	defer cancel()
-	if err := s.reportService.pushReportToGroup(jobCtx, cfg, report, *group, true); err != nil {
+	// autoRetry=false：失败后的排队/计数/上限统一由本调度器的 FinishPush 负责，
+	// 避免 pushReportToGroup 内部 UpsertPush 与这里重复计数。
+	if pushErr := s.reportService.pushReportToGroup(jobCtx, cfg, report, *group, false); pushErr == nil {
 		logger.LegacyPrintf("service.report",
-			"[ReportRetry] push retry failed report=%d group=%d err=%v", report.ID, group.ID, err)
+			"[ReportRetry] push retry done report=%d group=%d", report.ID, group.ID)
+		done()
 		return
+	} else {
+		logger.LegacyPrintf("service.report",
+			"[ReportRetry] push retry failed report=%d group=%d err=%v", report.ID, group.ID, pushErr)
+		status, outcome, next, consume := planPushFailure(task, pushErr, ctx.Err() != nil, timezone.Now())
+		finish(status, outcome, pushErr.Error(), next, consume)
 	}
-	logger.LegacyPrintf("service.report",
-		"[ReportRetry] push retry done report=%d group=%d", report.ID, group.ID)
 }
 
-func (s *ReportRetrySchedulerService) reschedulePush(ctx context.Context, task ReportRetryTask, retryErr error) {
-	next := timezone.Now().Add(reportRetryInterval)
-	updated := task
-	updated.NextRetryAt = &next
-	updated.LastError = truncateReportError(retryErr.Error())
-	_, _ = s.retryRepo.UpsertPush(ctx, &updated)
+// planPushFailure 决定一次推送失败后的任务去向：
+//   - 本轮被取消（预算/停机）：不计次，1 分钟后重排，避免白占租约等 30 分钟；
+//   - 永久错误（webhook 非法/404/未配置）：转 manual_repair，停止自动重试；
+//   - 次数耗尽：转 failed，等人工介入；
+//   - 其余（429/5xx/网络）：pending + 30min ± 5min 抖动，计入一次尝试。
+func planPushFailure(task ReportRetryTask, pushErr error, canceled bool, now time.Time) (status, outcome string, next *time.Time, consume bool) {
+	if canceled {
+		t := now.Add(reportTaskRetryDelay)
+		return domain.ReportRetryStatusPending, "", &t, false
+	}
+	permanent := reportFeishuErrorPermanent(pushErr) || errors.Is(pushErr, domain.ErrReportFeishuNotConfigured)
+	if permanent {
+		return domain.ReportRetryStatusManualRepair, domain.ReportTaskOutcomePermanent, nil, true
+	}
+	if task.Attempts+1 >= reportPushMaxAttempts {
+		return domain.ReportRetryStatusFailed, domain.ReportTaskOutcomeAttempts, nil, true
+	}
+	t := nextReportRetryAt(now)
+	return domain.ReportRetryStatusPending, "", &t, true
 }
 
 // webhookAlreadySucceeded 判断该群的 webhook 是否已被同一份报告成功投递过。

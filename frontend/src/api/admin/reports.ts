@@ -60,6 +60,8 @@ export interface ReportPushDelivery {
   attempt_count: number
   retry_status?: 'pending' | 'manual_repair'
   next_retry_at?: string
+  /** false=历史投递（群已删除/停用或用户已不在群），不参与状态统计 */
+  is_current?: boolean
 }
 
 export interface ReportFeishuGroup {
@@ -161,6 +163,7 @@ export async function generate(request: {
 
 export interface GenerateAllResult {
   generated: number
+  requested?: number
   error: string
   pending?: number
   skipped?: number
@@ -169,9 +172,27 @@ export interface GenerateAllResult {
   total?: number
 }
 
+export interface ReportActiveUser {
+  user_id: number
+  username: string
+  email: string
+  requests: number
+}
+
+export async function listActiveUsers(request: {
+  type: ReportType
+  date?: string
+}): Promise<ReportActiveUser[]> {
+  const { data } = await apiClient.get<ReportActiveUser[]>('/admin/reports/active-users', {
+    params: request
+  })
+  return data
+}
+
 export async function generateAll(request: {
   type: ReportType
   date?: string
+  user_ids?: number[]
 }): Promise<GenerateAllResult> {
   const { data } = await apiClient.post<GenerateAllResult>('/admin/reports/generate-all', request, {
     timeout: GENERATE_ALL_TIMEOUT_MS
@@ -261,6 +282,7 @@ const reportsAPI = {
   getById,
   generate,
   generateAll,
+  listActiveUsers,
   taskSummary,
   retryTasks,
   getConfig,

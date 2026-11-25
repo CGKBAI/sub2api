@@ -86,6 +86,8 @@ type ReportPushDelivery struct {
 	AttemptCount int        `json:"attempt_count"`
 	RetryStatus  string     `json:"retry_status,omitempty"`
 	NextRetryAt  *time.Time `json:"next_retry_at,omitempty"`
+	// IsCurrent=false：历史投递（群已删除/停用，或用户已不在该群），不参与状态判定。
+	IsCurrent bool `json:"is_current"`
 }
 
 // ReportFromService 从服务层实体转换。
@@ -116,6 +118,28 @@ func ReportFromService(r *service.Report) *Report {
 	}
 }
 
+// ReportActiveUser 是某周期内有用量的用户（选择用户生成弹窗）。
+type ReportActiveUser struct {
+	UserID   int64  `json:"user_id"`
+	Username string `json:"username"`
+	Email    string `json:"email"`
+	Requests int64  `json:"requests"`
+}
+
+// ReportActiveUsersFromService 从服务层实体转换。
+func ReportActiveUsersFromService(items []service.ReportActiveUser) []ReportActiveUser {
+	out := make([]ReportActiveUser, 0, len(items))
+	for i := range items {
+		out = append(out, ReportActiveUser{
+			UserID:   items[i].UserID,
+			Username: items[i].Username,
+			Email:    items[i].Email,
+			Requests: items[i].Requests,
+		})
+	}
+	return out
+}
+
 func reportDeliveriesFromService(items []service.ReportPushDelivery) []ReportPushDelivery {
 	if len(items) == 0 {
 		return nil
@@ -131,6 +155,7 @@ func reportDeliveriesFromService(items []service.ReportPushDelivery) []ReportPus
 			AttemptCount: d.AttemptCount,
 			RetryStatus:  d.RetryStatus,
 			NextRetryAt:  d.NextRetryAt,
+			IsCurrent:    d.IsCurrent,
 		})
 	}
 	return out

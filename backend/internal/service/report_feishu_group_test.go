@@ -21,8 +21,9 @@ import (
 
 type fakeReportGroupRepo struct {
 	ReportGroupRepository
-	groups []ReportFeishuGroup
-	calls  int32
+	groups     []ReportFeishuGroup
+	calls      int32
+	reportRepo *fakePushReportRepo
 
 	mu         sync.Mutex
 	deliveries map[int64][]ReportPushDelivery
@@ -63,7 +64,78 @@ func (f *fakeReportGroupRepo) UpsertDelivery(ctx context.Context, d *ReportPushD
 func (f *fakeReportGroupRepo) ListDeliveriesByReportIDs(ctx context.Context, ids []int64) (map[int64][]ReportPushDelivery, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.deliveries, nil
+	out := make(map[int64][]ReportPushDelivery, len(f.deliveries))
+	for reportID, list := range f.deliveries {
+		for _, d := range list {
+			d.GroupExists, d.GroupEnabled, d.IsCurrent = f.currentFlagsLocked(d.GroupID)
+			out[reportID] = append(out[reportID], d)
+		}
+	}
+	return out, nil
+}
+
+// currentFlagsLocked 以 f.groups（当前用户所属启用群）模拟数据库里的目标集合：
+// 不在列表里的群 = 已删除/停用/用户已移出，历史投递 IsCurrent=false。
+func (f *fakeReportGroupRepo) currentFlagsLocked(groupID int64) (exists, enabled, current bool) {
+	for _, g := range f.groups {
+		if g.ID == groupID {
+			return true, g.Enabled, g.Enabled
+		}
+	}
+	return false, false, false
+}
+
+func (f *fakeReportGroupRepo) FinalizeDelivery(ctx context.Context, d *ReportPushDelivery, userID int64, now time.Time, expectedGroups int) error {
+	if d.AttemptedAt.IsZero() {
+		d.AttemptedAt = now
+	}
+	f.mu.Lock()
+	if f.deliveries == nil {
+		f.deliveries = map[int64][]ReportPushDelivery{}
+	}
+	list := f.deliveries[d.ReportID]
+	replaced := false
+	for i := range list {
+		if list[i].GroupID == d.GroupID {
+			d.AttemptCount = list[i].AttemptCount + 1
+			list[i] = *d
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		d.AttemptCount = 1
+		list = append(list, *d)
+	}
+	f.deliveries[d.ReportID] = list
+
+	total, failed := 0, 0
+	for _, item := range list {
+		_, _, current := f.currentFlagsLocked(item.GroupID)
+		if !current {
+			continue
+		}
+		total++
+		if item.Status != domain.ReportPushStatusSuccess {
+			failed++
+		}
+	}
+	f.mu.Unlock()
+
+	if f.reportRepo != nil && total > 0 {
+		complete := total > 0
+		if expectedGroups > 0 && total < expectedGroups {
+			complete = false
+		}
+		if complete && failed == 0 {
+			at := now
+			f.reportRepo.lastPushAt = &at
+			f.reportRepo.lastErr = ""
+		} else if failed > 0 {
+			f.reportRepo.lastErr = "partial failure"
+		}
+	}
+	return nil
 }
 
 func (f *fakeReportGroupRepo) deliveryFor(reportID, groupID int64) (ReportPushDelivery, bool) {
@@ -115,6 +187,11 @@ func newFeishuTestServer(t *testing.T, code int, calls *int32, bodies *[]string)
 }
 
 func newTestService(reportRepo ReportRepository, groupRepo ReportGroupRepository) *ReportService {
+	if fg, ok := groupRepo.(*fakeReportGroupRepo); ok {
+		if fr, ok := reportRepo.(*fakePushReportRepo); ok {
+			fg.reportRepo = fr
+		}
+	}
 	return NewReportService(reportRepo, groupRepo, nil)
 }
 
@@ -296,6 +373,34 @@ func TestTestFeishuGroupSendsTestCard(t *testing.T) {
 	}
 	if !strings.Contains(bodies[0], "报告群组测试") || !strings.Contains(bodies[0], "计算群") {
 		t.Fatalf("test card body = %s", bodies[0])
+	}
+}
+
+func TestRefreshReportPushStateIgnoresStaleDeliveries(t *testing.T) {
+	groupRepo := &fakeReportGroupRepo{
+		// 当前用户只在这个群里；另一个群的历史失败记录应被忽略。
+		groups: []ReportFeishuGroup{{ID: 2, Name: "现有群", Enabled: true}},
+		deliveries: map[int64][]ReportPushDelivery{
+			200: {
+				{ReportID: 200, GroupID: 1, GroupName: "已移除群", Status: domain.ReportPushStatusFailed, Error: "old failure"},
+				{ReportID: 200, GroupID: 2, GroupName: "现有群", Status: domain.ReportPushStatusSuccess},
+			},
+		},
+	}
+	reportRepo := &fakePushReportRepo{}
+	svc := newTestService(reportRepo, groupRepo)
+	report := &Report{ID: 200, UserID: 7, Status: domain.ReportStatusDone}
+
+	svc.refreshReportPushState(context.Background(), report)
+
+	if reportRepo.lastPushAt == nil {
+		t.Fatal("pushed_at should be set when all current groups succeeded")
+	}
+	if reportRepo.lastErr != "" {
+		t.Fatalf("last_push_error = %q, want empty", reportRepo.lastErr)
+	}
+	if report.PushedAt == nil {
+		t.Fatal("report.PushedAt should be updated")
 	}
 }
 

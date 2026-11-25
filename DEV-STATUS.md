@@ -1,6 +1,6 @@
 # sub2api 日报/周报/月报功能 — 项目状态（供新 session 接续）
 
-> 本文档是完整项目上下文。最后更新：2026-11-25（**报告生成任务队列 v4.6（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
+> 本文档是完整项目上下文。最后更新：2026-11-25（**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
 
 ## 1. 功能与当前状态总览
 
@@ -23,6 +23,7 @@
 15. ✅ **报告生成/推送失败重试 v4.5**（2026-11-24 已发布 stable）：LLM 瞬时失败每 30 分钟重试生成（定时成功后自动推、手动只更新 Web）；飞书按「报告×群」重试失败投递，已成功群/同一 webhook 不重发；有旧成功报告时保留旧报告、只补推漏掉的群；永久错误（401/403/404、key/模型/webhook 配置）标记「需人工修复」并停止重试；见 §8 v4.5
 16. ✅ **提示词审计扫描器恢复**（2026-11-25）：根因 MiniMax `MiniMax-M2` 下线（404）+ base_url 缺 `/v1` + 编码套餐 key RPM 低（429）；已切 DeepSeek `https://api.deepseek.com/v1` + `deepseek-chat`，`input_limit=16000`、`worker_count=2`；新配置任务 0 失败，旧降级任务自然排空。见 §8「生产修复」
 17. ✅ **报告生成任务队列 v4.6**（2026-11-25 已发布 stable）：批量生成由「串行 for 循环」改为「任务表」——每用户每周期先上账 `pending`，worker 带 8 分钟租约并发 4 路领取；`pending/done/skipped/failed/manual_repair`（`running` 由租约派生，不落库）；重试上限 6 次后转 `failed`；管理端新增「生成进度」卡片与「补跑未完成」按钮。根因：旧实现里「没轮到」的用户既没有报告也没有记录，进程重启/30 分钟预算耗尽后当天不再补跑。见 §8 v4.6
+18. ✅ **重试任务 claim 化 v4.7**（2026-11-25，待发布）：推送重试不再裸 `SELECT`，改为与生成任务同构的 `ClaimPush`（`FOR UPDATE SKIP LOCKED` + `lease_owner/lease_until`）；`FinishPush` 统一写结局（成功 done / 取消不计次 1 分钟重排 / 永久错误 manual_repair / 6 次转 failed / 瞬时错误 30min±5min）；每次 claim 发唯一 claimID，Finish 时 fencing，租约被抢占则丢弃旧结果；重试时间统一加抖动。无迁移，复用 253 的列。见 §8 v4.7
 
 ## 2. 当前部署架构（双实例，共用一套数据）
 
@@ -563,6 +564,18 @@ docker compose up -d sub2api
 - **崩溃恢复 SQL 验证**：活租约任务领取返回 0 行；租约过期后同一任务被重新领取（`lease_owner` 从 `dead` 变为 `rescuer`）。
 - **发布（2026-11-25 14:00）**：备份 `sub2api:stable-backup-20261125-1400` → `sub2api:dev` 打 stable → 重建 33333；镜像 `094dbcb4991f`、`/health` 200、`[ReportRetry] scheduler started`；新路由返回 401（已注册）；`report_retry_tasks` 为空。
 - **今晚 20:00 观察点**：`[ReportScheduler] materialized daily ... candidates=N created=N`；20:30 后 `select status,count(*) from report_retry_tasks where period_start=<今日> group by 1` 应全为 `done`（低用量用户为 `skipped`）；管理端「生成进度」卡片数字与 `reports` 对账；若 `failed/manual_repair > 0` 点「补跑未完成」。
+
+### v4.7：重试任务 claim 化 + 抖动 + fencing（2026-11-25，待发布）
+
+> 背景：v4.6 只给「生成任务」加了租约，推送任务仍是裸 `SELECT` 后逐条推送；重试时间固定 +30 分钟；`FinishGeneration` 只按 id 更新。单实例下风险有限，但一旦多副本/滚动发布，或单个任务超过 8 分钟租约，就可能重复推送、旧 worker 覆盖新结果、几百个任务同秒集中重试。
+
+- **推送任务 claim 化**：新增 `ClaimPush`（与 `ClaimGeneration` 同构，共用 `claimTasks`：`UPDATE ... WHERE id IN (SELECT ... FOR UPDATE SKIP LOCKED) RETURNING`）替换 `ListDue`；调度器改为「claim 1 条 → 执行 → 写结局」，租约 6 分钟（覆盖 5 分钟推送超时）。逐条领取让每条任务的租约从「即将执行」才开始计时，不会因为排队提前过期。
+- **推送结局统一由调度器写**：新增 `FinishPush`。成功 → done；本轮被取消（预算/停机）→ 不计次、1 分钟后重排；永久错误（webhook 非法/404/未配置）→ manual_repair；`attempts+1 >= 6` → failed；其余（429/5xx/网络）→ pending + 30min±5min。重试路径调用 `pushReportToGroup(autoRetry=false)`，避免与内部 `UpsertPush` 双重计数。
+- **claimID fencing**：每次 claim 生成唯一 claimID（实例 ID 前 8 位 + UUID，≤64 字符），`FinishGeneration/FinishPush` 带 `AND lease_owner = claimID`；0 行受影响返回 `ErrReportTaskLeaseLost`，调用方丢弃结果。解决「旧 worker 睡醒后覆盖新 worker 状态」的 lost update。
+- **重试抖动**：新增 `nextReportRetryAt()`，生成/推送失败统一 30min ± 5min，避免一次上游故障后所有任务同一秒重试（惊群）。
+- **顺带**：`UpsertGeneration/UpsertPush` 冲突更新时清空租约，避免残留 `lease_owner` 让管理端显示「生成中」。
+- **无迁移**：复用 253 的 `lease_owner/lease_until/attempts` 列，纯代码改动，旧镜像继续兼容。
+- **验证**：`go build ./...`、`go vet ./internal/service ./internal/repository`、`go test ./internal/service ./internal/repository` 全绿；新增 `TestPlanPushFailure`（取消/永久/耗尽/瞬时四态）、`TestNextReportRetryAtHasJitter`（25–35 分钟且有多样性）、`TestProcessReportTaskDropsResultWhenLeaseStolen`（租约被抢后旧结果不落库）。
 
 ### 生产修复：提示词审计扫描器恢复（2026-11-25）
 

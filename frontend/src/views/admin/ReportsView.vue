@@ -8,6 +8,7 @@ import reportsAPI, {
   type ReportLLMConfig,
   type ReportType,
   type ReportFeishuGroup,
+  type ReportActiveUser,
   type ReportTaskItem,
   type ReportTaskSummary
 } from '@/api/admin/reports'
@@ -67,6 +68,28 @@ const activeDate = computed(() => {
 const generatingAll = ref(false)
 const generatingUserId = ref<number | null>(null)
 const pushingReportId = ref<number | null>(null)
+
+// 选择用户生成：只列当前周期内有用量的用户，支持搜索/多选。
+const generateSelectOpen = ref(false)
+const activeUsers = ref<ReportActiveUser[]>([])
+const activeUsersLoading = ref(false)
+const selectedUserIds = ref<number[]>([])
+const userSelectSearch = ref('')
+const filteredActiveUsers = computed(() => {
+  const q = userSelectSearch.value.trim().toLowerCase()
+  if (!q) return activeUsers.value
+  return activeUsers.value.filter(
+    (u) =>
+      (u.username ?? '').toLowerCase().includes(q) ||
+      (u.email ?? '').toLowerCase().includes(q) ||
+      String(u.user_id).includes(q)
+  )
+})
+const allVisibleSelected = computed(
+  () =>
+    filteredActiveUsers.value.length > 0 &&
+    filteredActiveUsers.value.every((u) => selectedUserIds.value.includes(u.user_id))
+)
 
 // 生成任务队列：某周期每个用户最新一条任务的状态汇总（谁完成、谁没轮到）。
 const taskSummary = ref<ReportTaskSummary | null>(null)
@@ -169,7 +192,7 @@ async function pushToFeishu(report: Report) {
   pushingReportId.value = report.id
   try {
     const updated = await reportsAPI.pushToFeishu(report.id)
-    const deliveries = updated.push_deliveries ?? []
+    const deliveries = (updated.push_deliveries ?? []).filter((d) => d.is_current !== false)
     const ok = deliveries.filter((d) => d.status === 'success').length
     if (deliveries.length > 0) {
       appStore.showSuccess(t('admin.reports.push.pushSuccessCount', { ok, total: deliveries.length }))
@@ -330,24 +353,31 @@ async function testGroup(group: ReportFeishuGroup) {
 
 function pushDeliverySummary(report: Report) {
   const deliveries = report.push_deliveries ?? []
-  if (deliveries.length === 0) return null
-  const ok = deliveries.filter((d) => d.status === 'success').length
-  const failed = deliveries.filter((d) => d.status === 'failed')
+  const current = deliveries.filter((d) => d.is_current !== false)
+  if (current.length === 0) return null
+  const ok = current.filter((d) => d.status === 'success').length
+  const failed = current.filter((d) => d.status === 'failed')
+  const stale = deliveries.length - current.length
+  const detail = failed
+    .map((d) => {
+      const retry =
+        d.retry_status === 'manual_repair'
+          ? ` · ${t('admin.reports.retry.pushManual')}`
+          : d.retry_status === 'pending'
+            ? ` · ${t('admin.reports.retry.pushRetrying')}`
+            : ''
+      return `${d.group_name || `#${d.group_id}`}: ${d.error || 'failed'}${retry}`
+    })
+    .join('\n')
   return {
-    total: deliveries.length,
+    total: current.length,
     ok,
     failed: failed.length,
-    detail: failed
-      .map((d) => {
-        const retry =
-          d.retry_status === 'manual_repair'
-            ? ` · ${t('admin.reports.retry.pushManual')}`
-            : d.retry_status === 'pending'
-              ? ` · ${t('admin.reports.retry.pushRetrying')}`
-              : ''
-        return `${d.group_name || `#${d.group_id}`}: ${d.error || 'failed'}${retry}`
-      })
-      .join('\n')
+    stale,
+    detail:
+      stale > 0
+        ? [detail, t('admin.reports.push.pushStaleHistory', { count: stale })].filter(Boolean).join('\n')
+        : detail
   }
 }
 
@@ -397,6 +427,68 @@ onMounted(() => {
   loadTaskSummary()
   loadHolidayAware()
 })
+
+async function openGenerateSelect() {
+  generateSelectOpen.value = true
+  selectedUserIds.value = []
+  userSelectSearch.value = ''
+  activeUsersLoading.value = true
+  try {
+    activeUsers.value = await reportsAPI.listActiveUsers({
+      type: activeReportType.value,
+      date: activeDate.value || undefined
+    })
+  } catch (error: any) {
+    activeUsers.value = []
+    appStore.showError(error?.message || String(error))
+  } finally {
+    activeUsersLoading.value = false
+  }
+}
+
+function toggleSelectedUser(userId: number) {
+  const idx = selectedUserIds.value.indexOf(userId)
+  if (idx >= 0) {
+    selectedUserIds.value.splice(idx, 1)
+  } else {
+    selectedUserIds.value.push(userId)
+  }
+}
+
+function toggleAllVisibleUsers() {
+  const visible = filteredActiveUsers.value.map((u) => u.user_id)
+  if (allVisibleSelected.value) {
+    selectedUserIds.value = selectedUserIds.value.filter((id) => !visible.includes(id))
+  } else {
+    const merged = new Set([...selectedUserIds.value, ...visible])
+    selectedUserIds.value = Array.from(merged)
+  }
+}
+
+async function generateSelected() {
+  if (selectedUserIds.value.length === 0 || generatingAll.value) return
+  generatingAll.value = true
+  try {
+    const res = await reportsAPI.generateAll({
+      type: activeReportType.value,
+      date: activeDate.value || undefined,
+      user_ids: selectedUserIds.value
+    })
+    appStore.showSuccess(
+      t('admin.reports.actions.generateSelectedDone', {
+        requested: selectedUserIds.value.length,
+        generated: res.generated
+      })
+    )
+    generateSelectOpen.value = false
+    await load()
+    await loadTaskSummary()
+  } catch (error: any) {
+    appStore.showError(error?.message || String(error))
+  } finally {
+    generatingAll.value = false
+  }
+}
 
 async function generateAll() {
   generatingAll.value = true
@@ -551,6 +643,14 @@ const statusBadge = computed(() => (status: string) => {
           </button>
           <button class="btn btn-secondary text-sm" @click="openSettings">
             {{ t('admin.reports.actions.settings') }}
+          </button>
+          <button
+            v-if="activeTab !== 'groups'"
+            class="btn btn-secondary text-sm"
+            :disabled="generatingAll"
+            @click="openGenerateSelect"
+          >
+            {{ t('admin.reports.actions.generateSelect') }}
           </button>
           <button
             v-if="activeTab !== 'groups'"
@@ -1102,6 +1202,85 @@ const statusBadge = computed(() => (status: string) => {
             </button>
           </div>
         </div>
+      </BaseDialog>
+
+      <BaseDialog
+        :show="generateSelectOpen"
+        :title="t('admin.reports.generateSelect.title')"
+        width="normal"
+        @close="generateSelectOpen = false"
+      >
+        <div class="space-y-3">
+          <p class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.reports.generateSelect.hint') }}
+          </p>
+          <div class="flex items-center gap-2">
+            <input
+              v-model="userSelectSearch"
+              type="text"
+              class="input flex-1 text-sm"
+              :placeholder="t('admin.reports.generateSelect.searchPlaceholder')"
+            />
+            <button
+              class="btn btn-secondary whitespace-nowrap text-xs"
+              :disabled="filteredActiveUsers.length === 0"
+              @click="toggleAllVisibleUsers"
+            >
+              {{
+                allVisibleSelected
+                  ? t('admin.reports.generateSelect.clearAll')
+                  : t('admin.reports.generateSelect.selectAll')
+              }}
+            </button>
+          </div>
+
+          <LoadingSpinner v-if="activeUsersLoading" />
+          <div
+            v-else
+            class="max-h-72 space-y-0.5 overflow-y-auto rounded-lg border border-gray-200 p-2 dark:border-gray-700"
+          >
+            <div v-if="filteredActiveUsers.length === 0" class="p-2 text-xs text-gray-400">
+              {{ t('admin.reports.generateSelect.empty') }}
+            </div>
+            <label
+              v-for="u in filteredActiveUsers"
+              :key="u.user_id"
+              class="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-gray-50 dark:hover:bg-gray-700"
+            >
+              <input
+                type="checkbox"
+                class="checkbox"
+                :checked="selectedUserIds.includes(u.user_id)"
+                @change="toggleSelectedUser(u.user_id)"
+              />
+              <span class="text-gray-900 dark:text-white">{{ u.username || u.email || `#${u.user_id}` }}</span>
+              <span class="truncate text-xs text-gray-400">{{ u.email }}</span>
+              <span class="ml-auto whitespace-nowrap text-xs text-gray-400">
+                {{ t('admin.reports.generateSelect.requests', { count: u.requests }) }}
+              </span>
+            </label>
+          </div>
+
+          <div class="text-xs text-gray-500 dark:text-gray-400">
+            {{ t('admin.reports.generateSelect.selected', { count: selectedUserIds.length }) }}
+          </div>
+        </div>
+        <template #footer>
+          <button class="btn btn-secondary text-sm" @click="generateSelectOpen = false">
+            {{ t('admin.reports.config.cancel') }}
+          </button>
+          <button
+            class="btn btn-primary text-sm"
+            :disabled="generatingAll || selectedUserIds.length === 0"
+            @click="generateSelected"
+          >
+            {{
+              generatingAll
+                ? t('admin.reports.actions.generating')
+                : t('admin.reports.generateSelect.submit')
+            }}
+          </button>
+        </template>
       </BaseDialog>
     </div>
   </AppLayout>

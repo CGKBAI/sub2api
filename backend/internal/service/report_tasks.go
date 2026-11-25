@@ -29,6 +29,9 @@ const (
 	reportTaskManualBudget = 10 * time.Minute
 	// reportTaskRetryDelay 预算取消/正常退出时的立即重排间隔（避免占用租约又等 30 分钟）。
 	reportTaskRetryDelay = time.Minute
+	// reportPushMaxAttempts 单个推送任务最多尝试次数。耗尽后转 failed 等人工介入，
+	// 避免飞书长期 5xx 时每 30 分钟无限重试。
+	reportPushMaxAttempts = 6
 )
 
 // ReportTaskMaterializeResult 是「上账」结果。
@@ -54,12 +57,13 @@ type reportTaskOutcome struct {
 	err  error
 }
 
-// MaterializeReportTasks 为某周期所有活跃用户「上账」：先写 pending 任务，再交给
-// worker 执行。上账是纯插入、毫秒级，即使下一秒进程崩溃，名单也已经落库。
+// MaterializeReportTasks 为某周期用户「上账」：先写 pending 任务，再交给 worker 执行。
+// userIDs 为空时取周期内所有活跃用户；非空时只处理指定用户（管理端选人生成）。
+// 上账是纯插入、毫秒级，即使下一秒进程崩溃，名单也已经落库。
 //
 // skipGenerated=true（定时批次）：已有成功报告的用户只补一条 done 台账，不再重生成。
 // skipGenerated=false（管理端手动「为所有活跃用户生成」）：保持原来的整体重生成语义。
-func (s *ReportService) MaterializeReportTasks(ctx context.Context, reportType string, ref time.Time, trigger ReportTrigger, suppressPush bool, skipGenerated bool) (ReportTaskMaterializeResult, error) {
+func (s *ReportService) MaterializeReportTasks(ctx context.Context, reportType string, ref time.Time, trigger ReportTrigger, suppressPush bool, skipGenerated bool, userIDs []int64) (ReportTaskMaterializeResult, error) {
 	result := ReportTaskMaterializeResult{}
 	if s == nil || s.reportRepo == nil {
 		return result, errors.New("report repository not initialized")
@@ -77,7 +81,7 @@ func (s *ReportService) MaterializeReportTasks(ctx context.Context, reportType s
 	if err != nil {
 		return result, err
 	}
-	userIDs, err := s.reportRepo.ListActiveUserIDs(ctx, windows.Start, windows.End)
+	userIDs, err = s.resolveReportTargetUserIDs(ctx, userIDs, windows.Start, windows.End)
 	if err != nil {
 		return result, err
 	}
@@ -130,6 +134,71 @@ func (s *ReportService) MaterializeReportTasks(ctx context.Context, reportType s
 	return result, nil
 }
 
+// resolveReportTargetUserIDs 决定本轮生成名单：显式指定优先，否则取周期内活跃用户。
+func (s *ReportService) resolveReportTargetUserIDs(ctx context.Context, userIDs []int64, start, end time.Time) ([]int64, error) {
+	if len(userIDs) > 0 {
+		return normalizeReportUserIDs(userIDs), nil
+	}
+	return s.reportRepo.ListActiveUserIDs(ctx, start, end)
+}
+
+func normalizeReportUserIDs(ids []int64) []int64 {
+	out := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+// ListActiveReportUsers 返回某周期内有用量的用户（管理端「选择用户生成」弹窗）。
+func (s *ReportService) ListActiveReportUsers(ctx context.Context, reportType string, ref time.Time) ([]ReportActiveUser, error) {
+	if s == nil || s.reportRepo == nil {
+		return nil, errors.New("report repository not initialized")
+	}
+	if reportType != domain.ReportTypeDaily && reportType != domain.ReportTypeWeekly && reportType != domain.ReportTypeMonthly {
+		return nil, domain.ErrReportInvalidType
+	}
+	cfg, err := s.GetReportConfig(ctx)
+	if err != nil {
+		cfg = defaultReportLLMConfig()
+	}
+	windows, err := resolveReportWindows(reportType, ref, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return s.reportRepo.ListActiveUsers(ctx, windows.Start, windows.End)
+}
+
+// MissingReportUserIDs 返回 ids 中不存在的用户 ID（显式选人时提前拦截）。
+func (s *ReportService) MissingReportUserIDs(ctx context.Context, ids []int64) ([]int64, error) {
+	if s == nil || s.reportRepo == nil {
+		return nil, errors.New("report repository not initialized")
+	}
+	ids = normalizeReportUserIDs(ids)
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	existing, err := s.reportRepo.ListExistingUserIDs(ctx, ids)
+	if err != nil {
+		return nil, err
+	}
+	missing := make([]int64, 0)
+	for _, id := range ids {
+		if _, ok := existing[id]; !ok {
+			missing = append(missing, id)
+		}
+	}
+	return missing, nil
+}
+
 // RunGenerationTasks 领取并执行到期任务：每轮领取 concurrency 条、并发执行、
 // 全部完成后领取下一轮。到达 budget 或 ctx 取消就停，剩余任务保持 pending。
 func (s *ReportService) RunGenerationTasks(ctx context.Context, budget time.Duration, concurrency int) (ReportTaskDrainResult, error) {
@@ -148,7 +217,7 @@ func (s *ReportService) RunGenerationTasks(ctx context.Context, budget time.Dura
 		if ctx.Err() != nil || time.Now().After(deadline) {
 			break
 		}
-		tasks, err := s.retryRepo.ClaimGeneration(ctx, s.taskWorkerID, timezone.Now(), concurrency, reportTaskLeaseTTL)
+		tasks, err := s.retryRepo.ClaimGeneration(ctx, s.newClaimID(), timezone.Now(), concurrency, reportTaskLeaseTTL)
 		if err != nil {
 			return result, err
 		}
@@ -197,7 +266,14 @@ func (s *ReportService) ProcessReportTask(ctx context.Context, task ReportRetryT
 	now := timezone.Now()
 
 	finish := func(status, outcome, lastErr string, next *time.Time, reportID int64, consume bool) reportTaskOutcome {
-		if ferr := s.retryRepo.FinishGeneration(ctx, task.ID, status, outcome, truncateReportError(lastErr), next, reportID, consume); ferr != nil {
+		if ferr := s.retryRepo.FinishGeneration(ctx, task.ID, task.LeaseOwner, status, outcome, truncateReportError(lastErr), next, reportID, consume); ferr != nil {
+			if errors.Is(ferr, ErrReportTaskLeaseLost) {
+				// 租约已过期并被其他 worker 重新领取：本次结果作废，不能覆盖新状态。
+				logger.LegacyPrintf("service.report",
+					"[ReportTask] task=%d lease lost (owner=%s), result dropped", task.ID, task.LeaseOwner)
+				// 结果已作废，不计入本轮的 generated/failed 统计（归到 rescheduled）。
+				return reportTaskOutcome{err: ferr}
+			}
 			logger.LegacyPrintf("service.report", "[ReportTask] finish task=%d status=%s: %v", task.ID, status, ferr)
 			return reportTaskOutcome{kind: status, err: ferr}
 		}
@@ -235,7 +311,7 @@ func (s *ReportService) ProcessReportTask(ctx context.Context, task ReportRetryT
 	if task.Attempts+1 >= reportTaskMaxAttempts {
 		return finish(domain.ReportRetryStatusFailed, domain.ReportTaskOutcomeAttempts, err.Error(), nil, task.ReportID, true)
 	}
-	next := now.Add(reportRetryInterval)
+	next := nextReportRetryAt(now)
 	return finish(domain.ReportRetryStatusPending, "", err.Error(), &next, task.ReportID, true)
 }
 

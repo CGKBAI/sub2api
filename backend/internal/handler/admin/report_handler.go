@@ -2,6 +2,7 @@ package admin
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -101,7 +102,12 @@ type generateAllReportRequest struct {
 	Type string `json:"type" binding:"required,oneof=daily weekly monthly"`
 	// Date 基准日期（YYYY-MM-DD，服务器时区）；为空取当天
 	Date string `json:"date" binding:"omitempty,datetime=2006-01-02"`
+	// UserIDs 限定生成名单；为空表示本期所有活跃用户。
+	UserIDs []int64 `json:"user_ids"`
 }
+
+// maxReportGenerateUsers 单次手动批量生成允许选择的最大用户数。
+const maxReportGenerateUsers = 500
 
 // Generate handles generating a report for one user (manual trigger / retry)
 // POST /api/v1/admin/reports/generate
@@ -144,6 +150,32 @@ func (h *ReportHandler) GenerateAll(c *gin.Context) {
 		return
 	}
 
+	// 显式传空数组视为参数错误：避免“想选 0 人”被误解成“全部活跃用户”。
+	if req.UserIDs != nil && len(req.UserIDs) == 0 {
+		response.BadRequest(c, "user_ids must not be empty; omit it to generate for all active users")
+		return
+	}
+	userIDs := normalizeRequestUserIDs(req.UserIDs)
+	if req.UserIDs != nil && len(userIDs) == 0 {
+		response.BadRequest(c, "user_ids contains no valid user id")
+		return
+	}
+	if len(userIDs) > maxReportGenerateUsers {
+		response.BadRequest(c, fmt.Sprintf("too many users selected: max %d", maxReportGenerateUsers))
+		return
+	}
+	if len(userIDs) > 0 {
+		missing, err := h.reportService.MissingReportUserIDs(c.Request.Context(), userIDs)
+		if err != nil {
+			response.ErrorFrom(c, err)
+			return
+		}
+		if len(missing) > 0 {
+			response.BadRequest(c, "users not found: "+joinInt64s(missing))
+			return
+		}
+	}
+
 	// Detach from the request context: the batch runs one LLM call per user and
 	// can outlive the HTTP request. If the client (or its 30s axios timeout)
 	// disconnects, cancelling the request context would abort the remaining
@@ -151,7 +183,7 @@ func (h *ReportHandler) GenerateAll(c *gin.Context) {
 	ctx, cancel := context.WithTimeout(context.Background(), reportBatchGenerateTimeout)
 	defer cancel()
 
-	generated, firstErr := h.reportService.GenerateForAllUsers(ctx, req.Type, ref, service.ReportTriggerManual, false)
+	generated, firstErr := h.reportService.GenerateForUsers(ctx, req.Type, ref, service.ReportTriggerManual, false, userIDs)
 	if generated == 0 && firstErr != nil {
 		response.ErrorFrom(c, firstErr)
 		return
@@ -162,6 +194,7 @@ func (h *ReportHandler) GenerateAll(c *gin.Context) {
 	scancel()
 	resp := gin.H{
 		"generated": generated,
+		"requested": len(userIDs),
 		"error":     errorString(firstErr),
 	}
 	if summaryErr == nil {
@@ -172,6 +205,29 @@ func (h *ReportHandler) GenerateAll(c *gin.Context) {
 		resp["total"] = summary.Total
 	}
 	response.Success(c, resp)
+}
+
+// ActiveUsers 返回该周期内有用量的用户（管理端「选择用户生成」弹窗）。
+// GET /api/v1/admin/reports/active-users?type=daily&date=YYYY-MM-DD
+func (h *ReportHandler) ActiveUsers(c *gin.Context) {
+	reportType := strings.TrimSpace(c.Query("type"))
+	if reportType == "" {
+		reportType = service.ReportTypeDaily
+	}
+	if reportType != service.ReportTypeDaily && reportType != service.ReportTypeWeekly && reportType != service.ReportTypeMonthly {
+		response.BadRequest(c, "Invalid report type")
+		return
+	}
+	ref, ok := reportRefDate(c, c.Query("date"))
+	if !ok {
+		return
+	}
+	users, err := h.reportService.ListActiveReportUsers(c.Request.Context(), reportType, ref)
+	if err != nil {
+		response.ErrorFrom(c, err)
+		return
+	}
+	response.Success(c, dto.ReportActiveUsersFromService(users))
 }
 
 // TaskSummary 返回某周期每个用户最新生成任务的状态分布与未完成名单。
@@ -393,6 +449,30 @@ func errorString(err error) string {
 		return ""
 	}
 	return err.Error()
+}
+
+func normalizeRequestUserIDs(ids []int64) []int64 {
+	out := make([]int64, 0, len(ids))
+	seen := make(map[int64]struct{}, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
+func joinInt64s(ids []int64) string {
+	parts := make([]string, 0, len(ids))
+	for _, id := range ids {
+		parts = append(parts, strconv.FormatInt(id, 10))
+	}
+	return strings.Join(parts, ",")
 }
 
 // ===================== 报告群组管理 =====================

@@ -101,7 +101,7 @@ async function pushToFeishu(report: Report) {
   pushingReportId.value = report.id
   try {
     const updated = await userReportsAPI.pushMyReportToFeishu(report.id)
-    const deliveries = updated.push_deliveries ?? []
+    const deliveries = (updated.push_deliveries ?? []).filter((d) => d.is_current !== false)
     const ok = deliveries.filter((d) => d.status === 'success').length
     if (deliveries.length > 0) {
       appStore.showSuccess(t('admin.reports.push.pushSuccessCount', { ok, total: deliveries.length }))
@@ -117,7 +117,7 @@ async function pushToFeishu(report: Report) {
 }
 
 function pushDeliverySummary(report: Report) {
-  const deliveries = report.push_deliveries ?? []
+  const deliveries = (report.push_deliveries ?? []).filter((d) => d.is_current !== false)
   if (deliveries.length === 0) return null
   const ok = deliveries.filter((d) => d.status === 'success').length
   const failed = deliveries.filter((d) => d.status === 'failed')

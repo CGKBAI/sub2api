@@ -14,6 +14,8 @@ export default {
     },
     actions: {
       generateAll: 'Generate for all active users',
+      generateSelect: 'Select users',
+      generateSelectedDone: 'Submitted {requested} users, generated {generated} reports',
       generating: 'Generating…',
       generateFor: 'Generate for this user',
       retry: 'Retry',
@@ -31,6 +33,17 @@ export default {
         'On: daily = every workday, weekly = last workday of the week, monthly = first workday of the month (previous month), skipping statutory holidays and weekends (adjusted workdays included). Off: daily = every day (only users with more than 10 requests that day), weekly = fixed Friday, monthly = last calendar day of the month (current month). The cron decides the time of day only (default 19:00)',
       holidayToggled: 'Holiday awareness toggled',
     },
+    generateSelect: {
+      title: 'Select users to generate reports',
+      hint: 'Only users with usage in this period are listed. Users who already have a report will be regenerated and overwritten.',
+      searchPlaceholder: 'Search username / email / ID',
+      selectAll: 'Select all results',
+      clearAll: 'Clear all results',
+      empty: 'No active users in this period',
+      selected: '{count} selected',
+      requests: '{count} requests',
+      submit: 'Generate'
+    },
     stats: {
       requests: 'Requests',
       inputTokens: 'Input tokens',
@@ -47,6 +60,7 @@ export default {
       pushFailed: 'Push failed',
       pushSuccessCount: 'Pushed to {ok}/{total} groups',
       pushPartial: 'Partial failure {ok}/{total} groups',
+      pushStaleHistory: '{count} historical deliveries (group removed/disabled) ignored',
       qualityWarn: '⚠️ Quality notice'
     },
     retry: {

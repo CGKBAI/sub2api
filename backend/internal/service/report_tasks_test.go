@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -111,12 +112,16 @@ func (f *fakeTaskQueueRepo) ClaimGeneration(_ context.Context, workerID string, 
 	return out, nil
 }
 
-func (f *fakeTaskQueueRepo) FinishGeneration(_ context.Context, id int64, status, outcome, lastError string, nextRetryAt *time.Time, reportID int64, consumeAttempt bool) error {
+func (f *fakeTaskQueueRepo) FinishGeneration(_ context.Context, id int64, claimID, status, outcome, lastError string, nextRetryAt *time.Time, reportID int64, consumeAttempt bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	t, ok := f.tasks[id]
 	if !ok {
 		return fmt.Errorf("task %d not found", id)
+	}
+	// 与真实仓储一致：claimID 非空时校验租约归属，被抢占则拒绝写入。
+	if claimID != "" && t.LeaseOwner != claimID {
+		return fmt.Errorf("%w: task=%d", ErrReportTaskLeaseLost, id)
 	}
 	t.Status = status
 	t.Outcome = outcome
@@ -340,7 +345,7 @@ func TestMaterializeReportTasksSkipsGeneratedUsers(t *testing.T) {
 	svc := newTaskTestService(t, reportRepo, queue, nil)
 
 	ref := time.Date(2026, 11, 24, 20, 0, 0, 0, timezone.Location())
-	result, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerScheduled, false, true)
+	result, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerScheduled, false, true, nil)
 	if err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
@@ -355,7 +360,7 @@ func TestMaterializeReportTasksSkipsGeneratedUsers(t *testing.T) {
 		t.Fatalf("generated user task = %+v", latest[2])
 	}
 	// 重复上账必须幂等：不产生第二条 pending。
-	again, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerScheduled, false, true)
+	again, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerScheduled, false, true, nil)
 	if err != nil {
 		t.Fatalf("materialize again: %v", err)
 	}
@@ -372,7 +377,7 @@ func TestMaterializeReportTasksManualKeepsRegenerateSemantics(t *testing.T) {
 	svc := newTaskTestService(t, reportRepo, queue, nil)
 
 	ref := time.Date(2026, 11, 24, 20, 0, 0, 0, timezone.Location())
-	result, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerManual, false, false)
+	result, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerManual, false, false, nil)
 	if err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
@@ -381,6 +386,35 @@ func TestMaterializeReportTasksManualKeepsRegenerateSemantics(t *testing.T) {
 	}
 	if task := queue.latestByUser(ReportTypeDaily, result.PeriodStart)[1]; task.Status != domain.ReportRetryStatusPending {
 		t.Fatalf("task = %+v", task)
+	}
+}
+
+func TestMaterializeReportTasksUsesExplicitUserIDs(t *testing.T) {
+	reportRepo := newFakeTaskReportRepo()
+	reportRepo.active = []int64{1, 2}
+	queue := newFakeTaskQueueRepo()
+	svc := newTaskTestService(t, reportRepo, queue, nil)
+
+	ref := time.Date(2026, 11, 24, 20, 0, 0, 0, timezone.Location())
+	// 3 不在活跃名单里：显式选择应覆盖“只生成活跃用户”的限制；重复/非法 ID 去重。
+	result, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerManual, false, false, []int64{2, 3, 3, 0})
+	if err != nil {
+		t.Fatalf("materialize: %v", err)
+	}
+	if result.Candidates != 2 || result.Created != 2 {
+		t.Fatalf("result = %+v, want candidates=2 created=2", result)
+	}
+	latest := queue.latestByUser(ReportTypeDaily, result.PeriodStart)
+	if len(latest) != 2 {
+		t.Fatalf("tasks = %d, want 2", len(latest))
+	}
+	if latest[1] != nil {
+		t.Fatalf("user 1 should not be materialized, got %+v", latest[1])
+	}
+	for _, uid := range []int64{2, 3} {
+		if latest[uid] == nil || latest[uid].Status != domain.ReportRetryStatusPending {
+			t.Fatalf("user %d task = %+v", uid, latest[uid])
+		}
 	}
 }
 
@@ -508,6 +542,33 @@ func TestProcessReportTaskCanceledContextDoesNotConsumeAttempt(t *testing.T) {
 	}
 }
 
+func TestProcessReportTaskDropsResultWhenLeaseStolen(t *testing.T) {
+	periodStart := time.Date(2026, 11, 24, 0, 0, 0, 0, timezone.Location())
+	reportRepo := newFakeTaskReportRepo()
+	reportRepo.requests[6] = 10
+	queue := newFakeTaskQueueRepo()
+	svc := newTaskTestService(t, reportRepo, queue, nil)
+	_, _ = queue.InsertPending(context.Background(), &ReportRetryTask{UserID: 6, ReportType: ReportTypeDaily, PeriodStart: periodStart})
+
+	claimed, err := queue.ClaimGeneration(context.Background(), "old-claim", timezone.Now(), 1, time.Minute)
+	if err != nil || len(claimed) != 1 {
+		t.Fatalf("claim = %d, err = %v", len(claimed), err)
+	}
+	// 模拟租约过期后被新 worker 领取：owner 变成 new-claim。
+	queue.mu.Lock()
+	queue.tasks[claimed[0].ID].LeaseOwner = "new-claim"
+	queue.mu.Unlock()
+
+	outcome := svc.ProcessReportTask(context.Background(), claimed[0])
+	if !errors.Is(outcome.err, ErrReportTaskLeaseLost) {
+		t.Fatalf("outcome err = %v, want ErrReportTaskLeaseLost", outcome.err)
+	}
+	task := queue.tasks[claimed[0].ID]
+	if task.LeaseOwner != "new-claim" || task.Status != domain.ReportRetryStatusPending || task.Attempts != 0 {
+		t.Fatalf("stale worker overwrote task = %+v", task)
+	}
+}
+
 func TestRunGenerationTasksProcessesAllAndRespectsBudget(t *testing.T) {
 	reportRepo := newFakeTaskReportRepo()
 	for i := int64(1); i <= 6; i++ {
@@ -517,7 +578,7 @@ func TestRunGenerationTasksProcessesAllAndRespectsBudget(t *testing.T) {
 	queue := newFakeTaskQueueRepo()
 	svc := newTaskTestService(t, reportRepo, queue, nil)
 	ref := time.Date(2026, 11, 24, 20, 0, 0, 0, timezone.Location())
-	if _, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerManual, false, false); err != nil {
+	if _, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerManual, false, false, nil); err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
 
@@ -546,7 +607,7 @@ func TestRunGenerationTasksLeavesTasksPendingWhenBudgetIsZero(t *testing.T) {
 	queue := newFakeTaskQueueRepo()
 	svc := newTaskTestService(t, reportRepo, queue, nil)
 	ref := time.Date(2026, 11, 24, 20, 0, 0, 0, timezone.Location())
-	if _, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerScheduled, false, true); err != nil {
+	if _, err := svc.MaterializeReportTasks(context.Background(), ReportTypeDaily, ref, ReportTriggerScheduled, false, true, nil); err != nil {
 		t.Fatalf("materialize: %v", err)
 	}
 

@@ -13,6 +13,7 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/pkg/pagination"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/timezone"
 	"github.com/Wei-Shaw/sub2api/internal/service"
+	"github.com/lib/pq"
 )
 
 type reportRepository struct {
@@ -384,6 +385,58 @@ func (r *reportRepository) ListActiveUserIDs(ctx context.Context, start, end tim
 			return out, err
 		}
 		out = append(out, uid)
+	}
+	return out, rows.Err()
+}
+
+// ListActiveUsers 列出时间窗内有用量的用户，供管理端「选择用户生成」。
+// 按请求数倒序，方便管理员优先挑重度使用者。
+func (r *reportRepository) ListActiveUsers(ctx context.Context, start, end time.Time) ([]service.ReportActiveUser, error) {
+	client := clientFromContext(ctx, r.client)
+	rows, err := client.QueryContext(ctx, `
+		SELECT u.id, COALESCE(u.username, ''), COALESCE(u.email, ''), COUNT(*) AS requests
+		FROM usage_logs l
+		JOIN users u ON u.id = l.user_id
+		WHERE l.created_at >= $1 AND l.created_at < $2
+		GROUP BY u.id, u.username, u.email
+		ORDER BY requests DESC, u.id
+	`, start, end)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make([]service.ReportActiveUser, 0, 32)
+	for rows.Next() {
+		var u service.ReportActiveUser
+		if err := rows.Scan(&u.UserID, &u.Username, &u.Email, &u.Requests); err != nil {
+			return nil, err
+		}
+		out = append(out, u)
+	}
+	return out, rows.Err()
+}
+
+// ListExistingUserIDs 返回给定 ID 中真实存在的用户集合。
+func (r *reportRepository) ListExistingUserIDs(ctx context.Context, ids []int64) (map[int64]struct{}, error) {
+	out := make(map[int64]struct{}, len(ids))
+	if len(ids) == 0 {
+		return out, nil
+	}
+	client := clientFromContext(ctx, r.client)
+	rows, err := client.QueryContext(ctx, `
+		SELECT id FROM users WHERE id = ANY($1)
+	`, pq.Array(ids))
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		out[id] = struct{}{}
 	}
 	return out, rows.Err()
 }
