@@ -114,6 +114,17 @@ func TestSanitizeReportBodyStripsLeadingTitle(t *testing.T) {
 	}
 }
 
+func TestSanitizeReportBodyStripsLeadingPreamble(t *testing.T) {
+	raw := "# 工作日报（2026-12-01）- 林欣梓\n\n" +
+		"本报告的统计窗口是「2026-11-30 20:00 ~ 2026-12-01 20:00」的滚动 24 小时，可能跨自然日；所有工作均归入「今日核心工作」。\n\n" +
+		validDailyBody
+
+	got := sanitizeReportBody(raw)
+	if got != validDailyBody {
+		t.Fatalf("leading preamble should be stripped, got:\n%s", got)
+	}
+}
+
 func TestReportQualityWarningsCompacts(t *testing.T) {
 	res := reportQualityResult{Hard: []string{"a", "b"}, Soft: []string{"b", "c"}}
 	got := reportQualityWarnings(res)

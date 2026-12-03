@@ -277,7 +277,8 @@ func uniqueStrings(in []string) []string {
 }
 
 // sanitizeReportBody 做无需重写的确定性清洗：去掉正文首部的 H1 标题行
-// （标题由后端 reportTitle 拼接）与残留的 think 标签。
+// （标题由后端 reportTitle 拼接）、第一个小节标题之前的前言（模型偶尔会把
+// system prompt 里的统计口径/格式说明当正文输出）与残留的 think 标签。
 func sanitizeReportBody(content string) string {
 	body := strings.TrimSpace(stripReasoningTrace(content))
 	// 只裁掉正文开头的标题行，正文中间出现的 # 交给质量校验标记。
@@ -288,6 +289,11 @@ func sanitizeReportBody(content string) string {
 			break
 		}
 		body = trimmed[loc[1]:]
+	}
+	// 报告正文必须从「## 一、」小节开始；模型偶尔会把统计口径/格式说明
+	// 当前言输出，这里统一裁掉第一个小节标题前的所有内容。
+	if loc := reportSectionHeadingRe.FindStringIndex(body); loc != nil && loc[0] > 0 {
+		body = body[loc[0]:]
 	}
 	return strings.TrimSpace(body)
 }

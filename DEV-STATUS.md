@@ -24,6 +24,7 @@
 16. ✅ **提示词审计扫描器恢复**（2026-11-25）：根因 MiniMax `MiniMax-M2` 下线（404）+ base_url 缺 `/v1` + 编码套餐 key RPM 低（429）；已切 DeepSeek `https://api.deepseek.com/v1` + `deepseek-chat`，`input_limit=16000`、`worker_count=2`；新配置任务 0 失败，旧降级任务自然排空。见 §8「生产修复」
 17. ✅ **报告生成任务队列 v4.6**（2026-11-25 已发布 stable）：批量生成由「串行 for 循环」改为「任务表」——每用户每周期先上账 `pending`，worker 带 8 分钟租约并发 4 路领取；`pending/done/skipped/failed/manual_repair`（`running` 由租约派生，不落库）；重试上限 6 次后转 `failed`；管理端新增「生成进度」卡片与「补跑未完成」按钮。根因：旧实现里「没轮到」的用户既没有报告也没有记录，进程重启/30 分钟预算耗尽后当天不再补跑。见 §8 v4.6
 18. ✅ **重试任务 claim 化 v4.7**（2026-11-25，待发布）：推送重试不再裸 `SELECT`，改为与生成任务同构的 `ClaimPush`（`FOR UPDATE SKIP LOCKED` + `lease_owner/lease_until`）；`FinishPush` 统一写结局（成功 done / 取消不计次 1 分钟重排 / 永久错误 manual_repair / 6 次转 failed / 瞬时错误 30min±5min）；每次 claim 发唯一 claimID，Finish 时 fencing，租约被抢占则丢弃旧结果；重试时间统一加抖动。无迁移，复用 253 的列。见 §8 v4.7
+19. ✅ **日报前言泄漏修复**（2026-12-03 已发布 stable）：v4.4 把统计窗口说明写进 system prompt 的「输出格式」段，`MiniMax-M2.7` 偶发把它当正文前言输出（生产 report 1000）；已把口径说明移出输出格式并明确禁止写进正文，`sanitizeReportBody` 统一裁掉第一个 `## 一、` 之前的任何前言，补回归测试。见 §8「生产修复：日报前言泄漏」
 
 ## 2. 当前部署架构（双实例，共用一套数据）
 
@@ -612,6 +613,28 @@ docker compose up -d sub2api
 - 增加扫描器请求速率限制/429 退避，避免高并发再次打满。
 - `scan_chunk_failed` 日志补 `http_status`/`retryable` 字段，下次排查更快。
 - 对 `scan_failed:*` 占比加告警（例如 10 分钟 >5%）。
+
+### 生产修复：日报前言泄漏（2026-12-03）
+
+> 现象：2026-12-01 日报（report 1000，用户 10）正文在 `## 一、今日核心工作` 前多出一行「本报告的统计窗口是「2026-11-30 20:00 ~ 2026-12-01 20:00」的滚动 24 小时，可能跨自然日；所有工作均归入「今日核心工作」。」，且 `quality_warnings` 为空。
+
+**根因**
+
+1. `reportSystemPrompt` 的日报分支把统计窗口说明放在了「输出格式」段里，紧挨 `## 一、今日核心工作`，模型把它当成正文模板的一部分。
+2. `reportSystemPrompt` 不接收日期，具体时间来自 user prompt 的 `周期：...`，说明是模型改写 system prompt 后填入的，不是后端拼接。
+3. `sanitizeReportBody` 只剥离开头 H1 标题；`checkReportQuality` 只校验小节/禁语/敏感信息，不校验正文是否以第一个小节开头，因此前言直接通过。
+
+**修复**
+
+- `reportSystemPrompt`：把统计窗口说明移出「输出格式」，改为「日报口径」并注明“仅用于理解素材，禁止写进报告正文”；输出格式明确要求正文第一行必须是 `## 一、今日核心工作`。
+- `sanitizeReportBody`：裁掉第一个 `## 一、` 小节标题前的所有前言，作为模型再次漂移时的确定性兜底。
+- `report_quality_test.go`：新增 `TestSanitizeReportBodyStripsLeadingPreamble`，用本次泄漏原句做回归。
+
+**验证与发布**
+
+- `go test ./internal/service -count=1` 全绿（137s）。
+- 镜像 `b59dfd646d41`：dev 33336、prod 33333 均健康；发布前备份 `sub2api:stable-backup-20261203-1212`。
+- 历史报告未改（按用户要求，已生成的不管）。
 
 ### 后续迭代
 
