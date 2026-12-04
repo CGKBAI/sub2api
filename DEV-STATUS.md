@@ -1,6 +1,6 @@
 # sub2api 日报/周报/月报功能 — 项目状态（供新 session 接续）
 
-> 本文档是完整项目上下文。最后更新：2026-12-03（**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
+> 本文档是完整项目上下文。最后更新：2026-12-04（**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
 
 ## 1. 功能与当前状态总览
 
@@ -25,6 +25,7 @@
 17. ✅ **报告生成任务队列 v4.6**（2026-11-25 已发布 stable）：批量生成由「串行 for 循环」改为「任务表」——每用户每周期先上账 `pending`，worker 带 8 分钟租约并发 4 路领取；`pending/done/skipped/failed/manual_repair`（`running` 由租约派生，不落库）；重试上限 6 次后转 `failed`；管理端新增「生成进度」卡片与「补跑未完成」按钮。根因：旧实现里「没轮到」的用户既没有报告也没有记录，进程重启/30 分钟预算耗尽后当天不再补跑。见 §8 v4.6
 18. ✅ **重试任务 claim 化 v4.7**（2026-11-25，待发布）：推送重试不再裸 `SELECT`，改为与生成任务同构的 `ClaimPush`（`FOR UPDATE SKIP LOCKED` + `lease_owner/lease_until`）；`FinishPush` 统一写结局（成功 done / 取消不计次 1 分钟重排 / 永久错误 manual_repair / 6 次转 failed / 瞬时错误 30min±5min）；每次 claim 发唯一 claimID，Finish 时 fencing，租约被抢占则丢弃旧结果；重试时间统一加抖动。无迁移，复用 253 的列。见 §8 v4.7
 19. ✅ **日报前言泄漏修复**（2026-12-03 已发布 stable）：v4.4 把统计窗口说明写进 system prompt 的「输出格式」段，`MiniMax-M2.7` 偶发把它当正文前言输出（生产 report 1000）；已把口径说明移出输出格式并明确禁止写进正文，`sanitizeReportBody` 统一裁掉第一个 `## 一、` 之前的任何前言，补回归测试。见 §8「生产修复：日报前言泄漏」
+20. ✅ **日报 LLM 内容审核 fallback**（2026-12-04 已发布 stable）：MiniMax 返回 `HTTP 422 input new_sensitive` 时自动用 DeepSeek `deepseek-chat` 重试同一份 prompt；API Key 从网关 DeepSeek 账号 id=2 读取，端点/模型写死，不新增管理端配置；质量重写继续使用备用模型。见 §8「生产增强：日报 LLM 内容审核 fallback」
 
 ## 2. 当前部署架构（双实例，共用一套数据）
 
@@ -635,6 +636,31 @@ docker compose up -d sub2api
 - `go test ./internal/service -count=1` 全绿（137s）。
 - 镜像 `b59dfd646d41`：dev 33336、prod 33333 均健康；发布前备份 `sub2api:stable-backup-20261203-1212`。
 - 历史报告未改（按用户要求，已生成的不管）。
+
+### 生产增强：日报 LLM 内容审核 fallback（2026-12-04）
+
+> 背景：2026-12-03 用户 20 的日报（report 1033）和用户 18（report 1040）都因 MiniMax 返回 `HTTP 422 input new_sensitive (1026)` 失败。该错误是上游内容安全审核拒绝整段输入（用户当天的素材含渗透测试/漏洞利用类文本），不是报告 prompt 或统计逻辑错误。422 被 `permanentReportLLMStatus` 判为永久错误，任务转 `manual_repair`，不会自动重试。
+
+**修复（按用户要求写死 DeepSeek fallback，不新增管理端配置）**
+
+- `reportLLMInputSensitive(err)`：只识别 `422` 且 message 包含 `new_sensitive`；其他 422 仍按永久错误处理。
+- `completeCheckedReport`：首次调用命中该错误时，读取网关 DeepSeek 账号 `id=2` 的 API Key，用 `https://api.deepseek.com/v1` + `deepseek-chat` 重试同一份 system/user prompt。
+- 质量校验要求重写时继续使用 `activeCfg`（fallback），避免重写又回到 MiniMax 被再次拦截。
+- 账号不存在、平台不是 deepseek、key 为空或 fallback 也失败时，保留原错误路径（`manual_repair`），不吞错。
+- 端点/模型/账号 id 是代码常量；密钥从 `accounts.credentials.api_key` 读取，不写进源码。
+- `ReportService` 新增最小账号接口 `ReportAccountRepository{GetByID}`，wire 注入完整 `AccountRepository`。
+
+**测试**
+
+- `report_fallback_test.go` 三例：422 new_sensitive → fallback 成功；普通 422 → 不 fallback；fallback 首轮质量不合格 → 重写仍走 fallback。
+- `go test ./internal/service -count=1` 全绿（147s）；`go build ./...` 通过。
+- 用账号 id=2 的 key 直接请求 DeepSeek `deepseek-chat` 验证可用（返回 `ok`，上游实际模型标识 `deepseek-flash`）。
+
+**发布**
+
+- 镜像 `001c1c10074f`：dev 33336、prod 33333 均健康。
+- 发布前备份 `sub2api:stable-backup-20261204-1456`。
+- 2026-12-03 的历史失败报告未补生成（按用户要求，本次不管）。
 
 ### 后续迭代
 

@@ -21,6 +21,15 @@ import (
 
 const reportLLMTimeout = 120 * time.Second
 
+// MiniMax 内容审核会以 HTTP 422 + "input new_sensitive" 拒绝整段素材。
+// 这类错误换一个审核策略不同的模型通常能通过，因此固定切换到 DeepSeek：
+// 端点/模型写死，API Key 从网关的 DeepSeek 账号读取，避免把密钥写进源码。
+const (
+	reportFallbackAccountID = 2
+	reportFallbackBaseURL   = "https://api.deepseek.com/v1"
+	reportFallbackModel     = "deepseek-chat"
+)
+
 // maxReportTurns 单次报告生成最多读取的请求条数（覆盖一天的量级）。
 const maxReportTurns = 300
 
@@ -59,16 +68,34 @@ const (
 	conversationWindowOversampleDen = 2
 )
 
+// ReportAccountRepository 是报告服务读取备用模型凭据所需的最小账号接口。
+// 只依赖 GetByID，避免把完整 AccountRepository 耦合进报告链路。
+type ReportAccountRepository interface {
+	GetByID(ctx context.Context, id int64) (*Account, error)
+}
+
 // ReportService 日报/周报核心服务。
 type ReportService struct {
 	reportRepo  ReportRepository
 	groupRepo   ReportGroupRepository
 	retryRepo   ReportRetryRepository
 	settingRepo SettingRepository
+	accountRepo ReportAccountRepository
 	llm         *reportLLMClient
 	feishu      *reportFeishuClient
+	// fallbackBaseURL/fallbackModel 是 MiniMax 内容审核拒绝后的备用模型配置。
+	// 默认指向 DeepSeek；字段保留给单测覆盖，不暴露到管理端。
+	fallbackBaseURL string
+	fallbackModel   string
 	// taskWorkerID 本实例标识（claimID 前缀，多实例下用于排查是谁在跑）。
 	taskWorkerID string
+}
+
+// SetAccountRepository 注入备用模型所需的账号读取能力（wire 使用）。
+func (s *ReportService) SetAccountRepository(repo ReportAccountRepository) {
+	if s != nil {
+		s.accountRepo = repo
+	}
 }
 
 // newClaimID 生成一次任务领取的唯一标识（≤64 字符，匹配 lease_owner 列宽）。
@@ -97,11 +124,13 @@ func NewReportService(reportRepo ReportRepository, groupRepo ReportGroupReposito
 // NewReportServiceWithRetry 构造包含重试队列的报告服务（wire 使用）。
 func NewReportServiceWithRetry(reportRepo ReportRepository, groupRepo ReportGroupRepository, retryRepo ReportRetryRepository, settingRepo SettingRepository) *ReportService {
 	return &ReportService{
-		reportRepo:   reportRepo,
-		groupRepo:    groupRepo,
-		retryRepo:    retryRepo,
-		settingRepo:  settingRepo,
-		taskWorkerID: uuid.NewString(),
+		reportRepo:      reportRepo,
+		groupRepo:       groupRepo,
+		retryRepo:       retryRepo,
+		settingRepo:     settingRepo,
+		taskWorkerID:    uuid.NewString(),
+		fallbackBaseURL: reportFallbackBaseURL,
+		fallbackModel:   reportFallbackModel,
 		llm: &reportLLMClient{
 			httpClient: &http.Client{Timeout: reportLLMTimeout + 10*time.Second},
 		},
@@ -832,6 +861,57 @@ func trimReportMaterials(items, conversationWindows []string, budget int) ([]str
 
 func runeLen(s string) int { return len([]rune(s)) }
 
+// reportLLMInputSensitive 判断是否为 MiniMax 内容审核拒绝（HTTP 422 + new_sensitive）。
+func reportLLMInputSensitive(err error) bool {
+	var callErr *reportLLMCallError
+	if !errors.As(err, &callErr) {
+		return false
+	}
+	return callErr.StatusCode == http.StatusUnprocessableEntity &&
+		strings.Contains(strings.ToLower(callErr.Message), "new_sensitive")
+}
+
+// fallbackReportLLMConfig 在命中内容审核时返回 DeepSeek 备用配置。
+// 账号读取失败、平台不匹配或没有 key 时返回 nil，保持原错误路径。
+func (s *ReportService) fallbackReportLLMConfig(ctx context.Context, err error) *ReportLLMConfig {
+	if s == nil || !reportLLMInputSensitive(err) || s.accountRepo == nil {
+		return nil
+	}
+	account, getErr := s.accountRepo.GetByID(ctx, reportFallbackAccountID)
+	if getErr != nil {
+		logger.LegacyPrintf("service.report", "[Report] fallback DeepSeek account lookup failed: %v", getErr)
+		return nil
+	}
+	if account == nil {
+		logger.LegacyPrintf("service.report", "[Report] fallback DeepSeek account %d not found", reportFallbackAccountID)
+		return nil
+	}
+	if !strings.EqualFold(account.Platform, "deepseek") {
+		logger.LegacyPrintf("service.report", "[Report] fallback account %d is not DeepSeek (platform=%s)", account.ID, account.Platform)
+		return nil
+	}
+	key, _ := account.Credentials["api_key"].(string)
+	key = strings.TrimSpace(key)
+	if key == "" {
+		logger.LegacyPrintf("service.report", "[Report] fallback DeepSeek account %d has empty api_key", account.ID)
+		return nil
+	}
+	baseURL := s.fallbackBaseURL
+	if baseURL == "" {
+		baseURL = reportFallbackBaseURL
+	}
+	model := s.fallbackModel
+	if model == "" {
+		model = reportFallbackModel
+	}
+	return &ReportLLMConfig{
+		Enabled: true,
+		BaseURL: strings.TrimRight(strings.TrimSpace(baseURL), "/"),
+		APIKey:  key,
+		Model:   strings.TrimSpace(model),
+	}
+}
+
 // completeCheckedReport 调用 LLM 生成正文并做确定性质量校验。
 // 命中硬违规时把违规清单回灌重写一次；重写仍不通过则选更轻的一份照发并返回
 // 警告。唯一例外：敏感信息在两次输出中都出现时整篇判失败（不落库、不推送）。
@@ -841,7 +921,16 @@ func (s *ReportService) completeCheckedReport(
 	systemPrompt, userPrompt, reportType string,
 	hasGoal bool,
 ) (string, []string, error) {
-	body, err := s.llm.ChatComplete(ctx, cfg, systemPrompt, userPrompt)
+	activeCfg := cfg
+	body, err := s.llm.ChatComplete(ctx, activeCfg, systemPrompt, userPrompt)
+	if err != nil {
+		if fallback := s.fallbackReportLLMConfig(ctx, err); fallback != nil {
+			logger.LegacyPrintf("service.report",
+				"[Report] primary LLM rejected input as sensitive, retrying with fallback model %s", fallback.Model)
+			activeCfg = fallback
+			body, err = s.llm.ChatComplete(ctx, activeCfg, systemPrompt, userPrompt)
+		}
+	}
 	if err != nil {
 		return "", nil, err
 	}
@@ -866,7 +955,7 @@ func (s *ReportService) completeCheckedReport(
 	logger.LegacyPrintf("service.report",
 		"[Report] quality check failed for %s report, retrying once: %s", reportType, strings.Join(first.Hard, "；"))
 
-	retried, retryErr := s.llm.ChatComplete(ctx, cfg, systemPrompt+reportQualityRetryNote(first), userPrompt)
+	retried, retryErr := s.llm.ChatComplete(ctx, activeCfg, systemPrompt+reportQualityRetryNote(first), userPrompt)
 	if retryErr != nil {
 		logger.LegacyPrintf("service.report", "[Report] quality retry call failed: %v", retryErr)
 		if first.Sensitive {

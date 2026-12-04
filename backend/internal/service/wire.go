@@ -687,8 +687,11 @@ func ProvideReportService(
 	groupRepo ReportGroupRepository,
 	retryRepo ReportRetryRepository,
 	settingRepo SettingRepository,
+	accountRepo AccountRepository,
 ) *ReportService {
-	return NewReportServiceWithRetry(reportRepo, groupRepo, retryRepo, settingRepo)
+	svc := NewReportServiceWithRetry(reportRepo, groupRepo, retryRepo, settingRepo)
+	svc.SetAccountRepository(accountRepo)
+	return svc
 }
 
 // ProvideReportSchedulerService creates and starts the report scheduler.

@@ -290,7 +290,7 @@ func initializeApplication(buildInfo handler.BuildInfo) (*Application, error) {
 	reportRepository := repository.NewReportRepository(client)
 	reportGroupRepository := repository.NewReportGroupRepository(client)
 	reportRetryRepository := repository.NewReportRetryRepository(client)
-	reportService := service.ProvideReportService(reportRepository, reportGroupRepository, reportRetryRepository, settingRepository)
+	reportService := service.ProvideReportService(reportRepository, reportGroupRepository, reportRetryRepository, settingRepository, accountRepository)
 	reportHandler := admin.NewReportHandler(reportService)
 	upstreamBillingProbeService := service.ProvideUpstreamBillingProbeService(accountRepository, accountTestService, settingService, leaderLockCache, db)
 	openCodeGoUsageService := service.ProvideOpenCodeGoUsageService(accountRepository, httpUpstream, settingService, leaderLockCache, db)
