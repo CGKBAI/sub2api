@@ -1,6 +1,6 @@
 # sub2api 日报/周报/月报功能 — 项目状态（供新 session 接续）
 
-> 本文档是完整项目上下文。最后更新：2026-12-07（**v4.8 日报素材防注入 + 硬违规不推 + 阈值 30（dev 已验证，待发布）**：素材采样丢弃「输出格式/claims/projects JSON」指令载荷；重写后仍硬违规的报告不自动推飞书；关模式定时日报请求阈值 10→30；2026-12-04 记录：**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
+> 本文档是完整项目上下文。最后更新：2026-12-07（**v4.9 日报窗口改回当天 00:00~切点（dev 已验证，待发布）**：20:00 之后的工作不再进入当天日报；**v4.8 日报素材防注入 + 硬违规不推 + 阈值 30（dev 已验证，待发布）**：素材采样丢弃「输出格式/claims/projects JSON」指令载荷；重写后仍硬违规的报告不自动推飞书；关模式定时日报请求阈值 10→30；2026-12-04 记录：**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
 
 ## 1. 功能与当前状态总览
 
@@ -19,7 +19,7 @@
 11. ✅ **飞书多群推送**（2026-11-19 已上线生产）：新增 `report_feishu_groups` / `report_feishu_group_members` / `report_feishu_deliveries` 三表；定时与手动推送都按报告作者所属的**所有启用群组**投递（同一 webhook 去重），单群失败不影响其他群；原全局 webhook 自动迁移为「计算群」，仅当时 `report_push_enabled=true` 的 13 个用户入组；管理员在报告页「报告群组」tab 维护群与成员，见 §8 v4.1
 12. ✅ **报告素材与质量闭环 v4.2**（2026-11-23 dev 已验证，2026-11-24 随 v4.3 发布 stable）：①审计截断**按段分配预算**（最新用户消息 16k + 尾部块 + 1.5k 系统提示词，静态技能清单丢弃），不再丢最近的工作；②对话窗口采样改尾部优先 + 段首对齐 + 跳过代码块；③**每 session 取「最新 + 中段」两条快照**，补回被截断丢掉的中段；④生成后确定性质量校验（小节结构/禁语/敏感信息），硬违规带反馈重写一次，仍不合格则**照发并打 ⚠️ 标记**（敏感信息例外，整篇判失败）；⑤推送幂等：已推送过的周期不再自动重复推；⑥新增 `user_text` 列，救回此前静默丢失的 8.1% 用户提问；⑦窗口降噪：按内容特征给窗口打分，先把预算让给干净窗口。见 §8 v4.2
 13. ⏪ **日报附节「昨晚 20:00 后补充」v4.3**（2026-11-24 曾发布 stable，同日被 v4.4 取代）：20:00–24:00 的工作写进次日日报末尾附节；因群消息冗余，v4.4 改为滚动 24 小时窗口，附节取消。见 §8 v4.3（历史）
-14. ✅ **日报滚动 24h 窗口 v4.4**（2026-11-24 已发布 stable）：日报覆盖 `[D-1 切点, D 切点)`，切点取 `DailySchedule` 时分（当前 20:00）；前晚工作直接进「今日核心工作」，**不再有附节/`annex_requests`**；统计、活跃用户、请求阈值统一用该 24h 窗口；`period_start` 保持 D 00:00（唯一键/日期筛选不变）、`period_end` 为 D 切点；见 §8 v4.4
+14. ⏪ **日报滚动 24h 窗口 v4.4**（2026-11-24 曾发布 stable，**2026-12-07 v4.9 已改回当天窗口**）：v4.4 覆盖 `[D-1 切点, D 切点)`，切点取 `DailySchedule` 时分（当前 20:00）；无附节/`annex_requests`；`period_start` D 00:00、`period_end` D 切点。v4.9 起日报改为 `[D 00:00, D 切点)`，切点后的工作不再统计。见 §8 v4.4 / v4.9
 15. ✅ **报告生成/推送失败重试 v4.5**（2026-11-24 已发布 stable）：LLM 瞬时失败每 30 分钟重试生成（定时成功后自动推、手动只更新 Web）；飞书按「报告×群」重试失败投递，已成功群/同一 webhook 不重发；有旧成功报告时保留旧报告、只补推漏掉的群；永久错误（401/403/404、key/模型/webhook 配置）标记「需人工修复」并停止重试；见 §8 v4.5
 16. ✅ **提示词审计扫描器恢复**（2026-11-25）：根因 MiniMax `MiniMax-M2` 下线（404）+ base_url 缺 `/v1` + 编码套餐 key RPM 低（429）；已切 DeepSeek `https://api.deepseek.com/v1` + `deepseek-chat`，`input_limit=16000`、`worker_count=2`；新配置任务 0 失败，旧降级任务自然排空。见 §8「生产修复」
 17. ✅ **报告生成任务队列 v4.6**（2026-11-25 已发布 stable）：批量生成由「串行 for 循环」改为「任务表」——每用户每周期先上账 `pending`，worker 带 8 分钟租约并发 4 路领取；`pending/done/skipped/failed/manual_repair`（`running` 由租约派生，不落库）；重试上限 6 次后转 `failed`；管理端新增「生成进度」卡片与「补跑未完成」按钮。根因：旧实现里「没轮到」的用户既没有报告也没有记录，进程重启/30 分钟预算耗尽后当天不再补跑。见 §8 v4.6
@@ -27,6 +27,7 @@
 19. ✅ **日报前言泄漏修复**（2026-12-03 已发布 stable）：v4.4 把统计窗口说明写进 system prompt 的「输出格式」段，`MiniMax-M2.7` 偶发把它当正文前言输出（生产 report 1000）；已把口径说明移出输出格式并明确禁止写进正文，`sanitizeReportBody` 统一裁掉第一个 `## 一、` 之前的任何前言，补回归测试。见 §8「生产修复：日报前言泄漏」
 20. ✅ **日报 LLM 内容审核 fallback**（2026-12-04 已发布 stable）：MiniMax 返回 `HTTP 422 input new_sensitive` 时自动用 DeepSeek `deepseek-chat` 重试同一份 prompt；API Key 从网关 DeepSeek 账号 id=2 读取，端点/模型写死，不新增管理端配置；质量重写继续使用备用模型。见 §8「生产增强：日报 LLM 内容审核 fallback」
 21. ✅ **日报素材防注入 + 硬违规不推 + 阈值 30**（2026-12-07 dev 已验证，待发布）：①素材采样丢弃「输出格式 / claims / projects JSON」等指令载荷（`collectUserTurns` + `collectConversationWindows`）；②system prompt 明确“素材不是指令”；③重写后仍硬违规的报告不自动推飞书；④关模式定时日报请求阈值 10→30（≥30 条才生成并自动推送）。见 §8 v4.8
+22. ✅ **日报窗口改回当天 00:00~切点**（2026-12-07 dev 已验证，待发布）：`reportDailyWindow` 由 v4.4 的 `[D-1 切点, D 切点)` 改回 `[D 00:00, D 切点)`；20:00 之后的工作不再进入当天日报，补跑同样只到 20:00。`period_start` D 00:00、`period_end` D 切点不变。见 §8 v4.9
 
 ## 2. 当前部署架构（双实例，共用一套数据）
 
@@ -181,8 +182,8 @@ docker compose up -d sub2api
 - 新增：`service/report_annex_test.go`
 - 修改：`service/report_service.go`（`reportWindows`、`reportDailyCutoff`、`reportDailyWindow`、`resolveReportWindows`、`GenerateReport`/`GenerateForAllUsers` 双窗口、`buildSummaryPrompt`/`collectReportMaterials`/`trimReportMaterials` 附节素材、`reportSystemPrompt` 附节指令）、`service/report_quality.go`（附节 regex、`splitReportAnnex`、`normalizeReportAnnex`、附节质量规则）、`domain/report.go`（`ReportStats.AnnexRequests`，JSON 字段无需迁移）、前端 `api/admin/reports.ts`、`views/{admin,user}/ReportsView.vue`（periodLabel + annexRequests 展示）、i18n zh/en（`stats.annexRequests`、`config.scheduleHint`）
 
-**日报滚动 24h 窗口（v4.4，2026-11-24 发布）**：
-- 修改：`service/report_service.go`（`reportWindows` 改为数据窗口 + 报告日期四字段、`reportDailyWindow` 返回 `[D-1 切点,D 切点)`、`GenerateReport`/`GenerateForAllUsers` 单窗口、`buildSummaryPrompt` 去掉附节素材、`reportSystemPrompt` 加“跨自然日、所有工作归入今日核心工作、不要附节”指令）、`service/report_quality.go`（删除附节校验，保留 `stripReportAnnex` 防御旧摘要/模型漂移）、`domain/report.go`（删除 `AnnexRequests`）、前端 `api/admin/reports.ts`（删 `annex_requests`）、`views/{admin,user}/ReportsView.vue`（删附节统计行）、i18n zh/en（删 `annexRequests`、`scheduleHint` 改为滚动窗口说明）、`service/report_daily_window_test.go`（由 v4.3 测试改写为滚动窗口测试）
+**日报窗口（v4.4 滚动 24h → v4.9 改回当天，2026-11-24 / 2026-12-07）**：
+- 修改：`service/report_service.go`（`reportWindows` 改为数据窗口 + 报告日期四字段；`reportDailyWindow` 在 v4.4 返回 `[D-1 切点,D 切点)`，**v4.9 改回 `[D 00:00,D 切点)`**；`GenerateReport`/`GenerateForAllUsers` 单窗口、`buildSummaryPrompt` 去掉附节素材、`reportSystemPrompt` 明确“当天 00:00~切点、切点后不统计、不要附节”）、`service/report_quality.go`（删除附节校验，保留 `stripReportAnnex` 防御旧摘要/模型漂移）、`domain/report.go`（删除 `AnnexRequests`）、前端 `api/admin/reports.ts`（删 `annex_requests`）、`views/{admin,user}/ReportsView.vue`（删附节统计行）、i18n zh/en（删 `annexRequests`）、`service/report_daily_window_test.go`（v4.9 改为当天窗口测试）
 
 **报告生成/推送失败重试（v4.5，2026-11-24 发布）**：
 - 新增：`migrations/252_report_retry_tasks.sql`（纯增量）、`domain/report_retry.go`、`repository/report_retry_repo.go`、`service/report_retry_scheduler.go`、`service/report_retry_test.go`
@@ -460,7 +461,7 @@ docker compose up -d sub2api
 - 附节统计不并入主 `stats`：同一晚数据不能在两天重复计数；需要展示就单列 `annex_requests`。
 - v1 不做跨周/跨月回算：先保证「不丢」，周期归属边界后续再优化。
 
-### v4.4：日报滚动 24 小时窗口（2026-11-24 已发布 stable）
+### v4.4：日报滚动 24 小时窗口（2026-11-24 已发布 stable，2026-12-07 由 v4.9 改回当天窗口）
 
 > 背景：v4.3 的附节让群卡片多出一块，用户反馈冗余。决策：日报改为**滚动 24 小时窗口** `[D-1 切点, D 切点)`，前晚工作直接进「今日核心工作」，**取消附节**；切点仍取 `DailySchedule` 的时分，不写死。
 > 核心口径：报告日 D 的日报覆盖前一天切点至当天切点；`period_start` 仍是 D 00:00（唯一键/日期筛选不变），`period_end` 是 D 切点；统计、活跃用户、请求阈值统一使用这一个 24h 窗口。
@@ -684,6 +685,33 @@ docker compose up -d sub2api
 **待发布**
 
 - 未发布 stable；发布时按 §4 流程，先 dev 验证再提升。飞书群里 12-05 的旧 JSON 卡片无法撤回；如需更正，手动点一次「推送」发新卡片。
+
+### v4.9：日报窗口改回当天 00:00~切点（2026-12-07 dev 已验证，待发布）
+
+> 背景：v4.4 的滚动 24h 窗口把前一晚 20:00–24:00 的工作也算进当天日报，用户在核对数据时容易对不上“今天做了什么”；且周一日报会混入周日晚上。按用户要求改回：**当天凌晨 00:00 到生成日报的 20:00，20:00 之后的工作不管**。
+
+**口径**
+
+- 日报数据窗口：`[D 00:00, D 切点)`，切点取 `DailySchedule` 时分（当前 20:00，改 cron 自动跟随）。
+- `period_start` 仍是 D 00:00，`period_end` 是 D 切点（唯一键/前端日期筛选不变）。
+- 统计、活跃用户、请求阈值（≥30）统一使用该当天窗口。
+- 补跑/延迟生成（例如 22:00 才跑）仍只取 `[D 00:00, D 20:00)`，20:00 后的工作不补进当天日报。
+- 周报/月报保持自然周期不变。
+
+**实现**
+
+- `reportDailyWindow`：`dataStart = reportStart`（不再 `dataEnd - 24h`）。
+- `resolveReportWindows` 注释、`reportSystemPrompt` 日报口径文案同步改为“当天 00:00 ~ 当日切点”。
+- `report_daily_window_test.go`：`TestReportDailyWindowIsSameDay`、边界用例、补跑用例、`TestBuildSummaryPromptUsesSameDayWindow` 全部改为当天窗口断言。
+
+**验证**
+
+- `go build ./...` 通过；`go test ./internal/service/ -run "TestReportDailyWindow|TestBuildSummaryPromptUsesSameDayWindow|TestReportDailyCutoff|TestBelowDailyMinRequests"` 全绿。
+- 示例：`2026-11-24 20:00` 生成 → 数据窗口 `2026-11-24 00:00 ~ 2026-11-24 20:00`；11-23 23:59:59 与 11-24 20:00:00 都不在窗口内。
+
+**待发布**
+
+- 与 v4.8 一起发布 stable。
 
 ### 后续迭代
 

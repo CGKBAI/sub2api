@@ -202,8 +202,9 @@ func reportDailyCutoff(cfg *ReportLLMConfig) (hour, minute int, label string) {
 	return hour, minute, fmt.Sprintf("%02d:%02d", hour, minute)
 }
 
-// reportDailyWindow 计算日报的滚动 24 小时窗口与报告日期。
-// 返回：报告日期 D 00:00、数据开始 D-1 切点、数据结束 D 切点。
+// reportDailyWindow 计算日报的当天窗口与报告日期。
+// 返回：报告日期 D 00:00、数据开始 D 00:00、数据结束 D 切点（默认 20:00）。
+// 口径：只统计当天 00:00 ~ 生成时刻切点；切点之后的工作不进入本日报。
 func reportDailyWindow(ref time.Time, hour, minute int) (reportStart, dataStart, dataEnd time.Time) {
 	reportStart = timezone.StartOfDay(ref)
 	cutoff := time.Duration(hour)*time.Hour + time.Duration(minute)*time.Minute
@@ -211,13 +212,13 @@ func reportDailyWindow(ref time.Time, hour, minute int) (reportStart, dataStart,
 		// 00:00 不是有效的日报切点（窗口会退化）；回退到 20:00。
 		cutoff = 20 * time.Hour
 	}
+	dataStart = reportStart
 	dataEnd = reportStart.Add(cutoff)
-	dataStart = dataEnd.Add(-24 * time.Hour)
 	return reportStart, dataStart, dataEnd
 }
 
 // resolveReportWindows 返回指定类型/基准时间的数据窗口。
-// 日报使用配置切点的滚动 24 小时；周报/月报保持 ReportPeriod 的自然周期。
+// 日报使用当天 00:00 ~ 配置切点；周报/月报保持 ReportPeriod 的自然周期。
 func resolveReportWindows(reportType string, ref time.Time, cfg *ReportLLMConfig) (reportWindows, error) {
 	start, end, err := ReportPeriod(reportType, ref)
 	if err != nil {
@@ -1620,7 +1621,7 @@ func reportSystemPrompt(reportType string) string {
 		b.WriteString("## 二、下月工作计划\n")
 		b.WriteString("1. <从本月工作自然延伸的方向>（1-4 条）\n")
 	default:
-		b.WriteString("日报口径：统计窗口是「前一日切点 ~ 当日切点」的滚动 24 小时，可能跨自然日；窗口内所有工作都归入「今日核心工作」，不要另起「昨晚」「附节」等小节。此口径仅用于理解素材，禁止写进报告正文。\n")
+		b.WriteString("日报口径：统计窗口是「当日 00:00 ~ 当日切点」（切点默认 20:00）；切点之后的工作不进入本日报，也不要另起「昨晚」「附节」等小节。此口径仅用于理解素材，禁止写进报告正文。\n")
 		b.WriteString("输出格式（日报。只输出以下小节，禁止输出标题、前言或其他小节；正文第一行必须是「## 一、今日核心工作」）：\n")
 		b.WriteString("## 一、今日核心工作\n")
 		b.WriteString("1. <今日工作项>（3-6 条，按重要性排序）\n\n")
