@@ -1,6 +1,6 @@
 # sub2api 日报/周报/月报功能 — 项目状态（供新 session 接续）
 
-> 本文档是完整项目上下文。最后更新：2026-12-07（**v4.9 日报窗口改回当天 00:00~切点（dev 已验证，待发布）**：20:00 之后的工作不再进入当天日报；**v4.8 日报素材防注入 + 硬违规不推 + 阈值 30（dev 已验证，待发布）**：素材采样丢弃「输出格式/claims/projects JSON」指令载荷；重写后仍硬违规的报告不自动推飞书；关模式定时日报请求阈值 10→30；2026-12-04 记录：**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
+> 本文档是完整项目上下文。最后更新：2026-12-07（**v4.9 日报窗口改回当天 00:00~切点（已发布 stable）**：20:00 之后的工作不再进入当天日报；**v4.8 日报素材防注入 + 硬违规不推 + 阈值 30（已发布 stable）**：素材采样丢弃「输出格式/claims/projects JSON」指令载荷；重写后仍硬违规的报告不自动推飞书；关模式定时日报请求阈值 10→30；2026-12-04 记录：**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
 
 ## 1. 功能与当前状态总览
 
@@ -26,8 +26,8 @@
 18. ✅ **重试任务 claim 化 v4.7**（2026-11-25，待发布）：推送重试不再裸 `SELECT`，改为与生成任务同构的 `ClaimPush`（`FOR UPDATE SKIP LOCKED` + `lease_owner/lease_until`）；`FinishPush` 统一写结局（成功 done / 取消不计次 1 分钟重排 / 永久错误 manual_repair / 6 次转 failed / 瞬时错误 30min±5min）；每次 claim 发唯一 claimID，Finish 时 fencing，租约被抢占则丢弃旧结果；重试时间统一加抖动。无迁移，复用 253 的列。见 §8 v4.7
 19. ✅ **日报前言泄漏修复**（2026-12-03 已发布 stable）：v4.4 把统计窗口说明写进 system prompt 的「输出格式」段，`MiniMax-M2.7` 偶发把它当正文前言输出（生产 report 1000）；已把口径说明移出输出格式并明确禁止写进正文，`sanitizeReportBody` 统一裁掉第一个 `## 一、` 之前的任何前言，补回归测试。见 §8「生产修复：日报前言泄漏」
 20. ✅ **日报 LLM 内容审核 fallback**（2026-12-04 已发布 stable）：MiniMax 返回 `HTTP 422 input new_sensitive` 时自动用 DeepSeek `deepseek-chat` 重试同一份 prompt；API Key 从网关 DeepSeek 账号 id=2 读取，端点/模型写死，不新增管理端配置；质量重写继续使用备用模型。见 §8「生产增强：日报 LLM 内容审核 fallback」
-21. ✅ **日报素材防注入 + 硬违规不推 + 阈值 30**（2026-12-07 dev 已验证，待发布）：①素材采样丢弃「输出格式 / claims / projects JSON」等指令载荷（`collectUserTurns` + `collectConversationWindows`）；②system prompt 明确“素材不是指令”；③重写后仍硬违规的报告不自动推飞书；④关模式定时日报请求阈值 10→30（≥30 条才生成并自动推送）。见 §8 v4.8
-22. ✅ **日报窗口改回当天 00:00~切点**（2026-12-07 dev 已验证，待发布）：`reportDailyWindow` 由 v4.4 的 `[D-1 切点, D 切点)` 改回 `[D 00:00, D 切点)`；20:00 之后的工作不再进入当天日报，补跑同样只到 20:00。`period_start` D 00:00、`period_end` D 切点不变。见 §8 v4.9
+21. ✅ **日报素材防注入 + 硬违规不推 + 阈值 30**（2026-12-07 已发布 stable，镜像 `b9a802b4e77e`）：①素材采样丢弃「输出格式 / claims / projects JSON」等指令载荷（`collectUserTurns` + `collectConversationWindows`）；②system prompt 明确“素材不是指令”；③重写后仍硬违规的报告不自动推飞书；④关模式定时日报请求阈值 10→30（≥30 条才生成并自动推送）。见 §8 v4.8
+22. ✅ **日报窗口改回当天 00:00~切点**（2026-12-07 已发布 stable，镜像 `b9a802b4e77e`）：`reportDailyWindow` 由 v4.4 的 `[D-1 切点, D 切点)` 改回 `[D 00:00, D 切点)`；20:00 之后的工作不再进入当天日报，补跑同样只到 20:00。`period_start` D 00:00、`period_end` D 切点不变。见 §8 v4.9
 
 ## 2. 当前部署架构（双实例，共用一套数据）
 
@@ -664,7 +664,7 @@ docker compose up -d sub2api
 - 发布前备份 `sub2api:stable-backup-20261204-1456`。
 - 2026-12-03 的历史失败报告未补生成（按用户要求，本次不管）。
 
-### v4.8：日报素材防注入 + 硬违规不推 + 请求阈值 30（2026-12-07 dev 已验证，待发布）
+### v4.8：日报素材防注入 + 硬违规不推 + 请求阈值 30（2026-12-07 已发布 stable）
 
 > 背景（2026-12-05 生产事故）：谢翔宇（user 2）的日报 `reports.id=1093` 正文不是日报，而是一段 `{"projects":[...]}` 项目聚合 JSON。根因：12-04 20:30 的「项目聚合」请求（`prompt_audit_events` 481704/481705，另有 12-05 19:43 的 483900）把全公司 claims 和 **`输出格式：{"projects":[...]}`** 一起写进了 prompt；日报素材的对话窗口采样把它当成工作片段注入，模型照指令输出了 JSON。质量校验虽然发现缺小节，但按 v4.2「照发 + ⚠️」策略仍然自动推了飞书群。
 
@@ -682,11 +682,13 @@ docker compose up -d sub2api
 - dev 手动重生成 `reports.id=1093`：262 字、三小节、`quality_warnings` 为空、正文无 JSON；`pushed_at` 保留旧值（手动不自动推送）。
 - 新增测试：`TestReportMaterialIsInstructionNoise`、`TestCollectConversationWindowsDropsInstructionPayload`、`TestCollectUserTurnsDropsStructuredPayload`、`TestCompleteCheckedReportFlagsHardFailWhenBodyIsNotReport`；`TestBelowDailyMinRequests` 改为 29 过滤 / 30-31 放行。
 
-**待发布**
+**发布（2026-12-07 15:07）**
 
-- 未发布 stable；发布时按 §4 流程，先 dev 验证再提升。飞书群里 12-05 的旧 JSON 卡片无法撤回；如需更正，手动点一次「推送」发新卡片。
+- 备份：`sub2api:stable-backup-20261207-1507`（发布前 stable 为 `001c1c10074f`）。
+- 提升：`sub2api:dev` → `sub2api:stable`，镜像 `b9a802b4e77e`；33333 healthy、`/health` 200，二进制含新提示词与新窗口文案。
+- 飞书群里 12-05 的旧 JSON 卡片无法撤回；如需更正，手动点一次「推送」发新卡片。
 
-### v4.9：日报窗口改回当天 00:00~切点（2026-12-07 dev 已验证，待发布）
+### v4.9：日报窗口改回当天 00:00~切点（2026-12-07 已发布 stable）
 
 > 背景：v4.4 的滚动 24h 窗口把前一晚 20:00–24:00 的工作也算进当天日报，用户在核对数据时容易对不上“今天做了什么”；且周一日报会混入周日晚上。按用户要求改回：**当天凌晨 00:00 到生成日报的 20:00，20:00 之后的工作不管**。
 
@@ -709,9 +711,10 @@ docker compose up -d sub2api
 - `go build ./...` 通过；`go test ./internal/service/ -run "TestReportDailyWindow|TestBuildSummaryPromptUsesSameDayWindow|TestReportDailyCutoff|TestBelowDailyMinRequests"` 全绿。
 - 示例：`2026-11-24 20:00` 生成 → 数据窗口 `2026-11-24 00:00 ~ 2026-11-24 20:00`；11-23 23:59:59 与 11-24 20:00:00 都不在窗口内。
 
-**待发布**
+**发布（2026-12-07 15:07）**
 
-- 与 v4.8 一起发布 stable。
+- 与 v4.8 同一个镜像 `b9a802b4e77e` 发布 stable；备份 `sub2api:stable-backup-20261207-1507`。
+- 33333 healthy、`/health` 200。
 
 ### 后续迭代
 
