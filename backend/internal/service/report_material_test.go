@@ -244,3 +244,58 @@ func TestBuildSummaryPromptDropsSnapshotsBeforeTurnsWhenOverBudget(t *testing.T)
 		t.Fatalf("prompt runes = %d, want <= %d", got, reportUserPromptMaxRunes)
 	}
 }
+
+func TestReportMaterialIsInstructionNoise(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want bool
+	}{
+		{"格式指令", `输出格式：{"projects":[{"name":"x"}]}`, true},
+		{"只输出JSON", `只输出一个 JSON 对象，不要输出其他文字`, true},
+		{"claims载荷", `{"claims":[{"claimId":"clm_123","title":"x"}]}`, true},
+		{"projects载荷", `{"projects":[{"name":"AI抗体工程平台","claimIds":["clm_123"]}]}`, true},
+		{"项目聚合指令", `已有项目：- CDH17 项目：CDH17；请归并后输出`, true},
+		{"高密度JSON", `{"a":1,"b":2,"c":3,"d":4}`, true},
+		{"正常中文工作", `修复报告页跨时区筛选偏差并补充单测`, false},
+		{"提到字段但非载荷", `把 claimId 字段改成可选参数`, false},
+		{"普通代码讨论", `调整 fetchUserTurns 的 limit 参数`, false},
+	}
+	for _, c := range cases {
+		if got := reportMaterialIsInstructionNoise(c.in); got != c.want {
+			t.Errorf("%s: got %v, want %v (input=%q)", c.name, got, c.want, c.in)
+		}
+	}
+}
+
+func TestCollectConversationWindowsDropsInstructionPayload(t *testing.T) {
+	clean := strings.Repeat("完成报告页跨时区筛选修复并补充单测。", 100)
+	instr := `输出格式：{"projects":[{"name":"AI抗体工程平台","claimIds":["clm_123"]}]}`
+	got := collectConversationWindows([]UserPromptSnippet{
+		{Content: clean},
+		{Content: instr},
+	})
+	if len(got) == 0 {
+		t.Fatal("clean windows should remain after filtering")
+	}
+	for _, w := range got {
+		if strings.Contains(w, "输出格式") || strings.Contains(w, "claimIds") {
+			t.Fatalf("instruction payload leaked into material: %q", w)
+		}
+	}
+}
+
+func TestCollectUserTurnsDropsStructuredPayload(t *testing.T) {
+	ts := time.Date(2026, 12, 4, 20, 30, 0, 0, time.Local)
+	turns := []UserPromptSnippet{
+		{Model: "m", CreatedAt: ts, CleanText: true, Content: `{"claims":[{"claimId":"clm_123","title":"x"}]}`},
+		{Model: "m", CreatedAt: ts.Add(time.Minute), CleanText: true, Content: "修复报告页跨时区筛选偏差"},
+	}
+	items := collectUserTurns(turns, 500)
+	if len(items) != 1 {
+		t.Fatalf("items = %v, want only the real work prompt", items)
+	}
+	if !strings.Contains(items[0], "修复报告页跨时区筛选偏差") {
+		t.Fatalf("unexpected item: %q", items[0])
+	}
+}

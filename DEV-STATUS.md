@@ -1,6 +1,6 @@
 # sub2api 日报/周报/月报功能 — 项目状态（供新 session 接续）
 
-> 本文档是完整项目上下文。最后更新：2026-12-04（**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
+> 本文档是完整项目上下文。最后更新：2026-12-07（**v4.8 日报素材防注入 + 硬违规不推 + 阈值 30（dev 已验证，待发布）**：素材采样丢弃「输出格式/claims/projects JSON」指令载荷；重写后仍硬违规的报告不自动推飞书；关模式定时日报请求阈值 10→30；2026-12-04 记录：**日报 LLM 内容审核 fallback 已发布 stable**：MiniMax 返回 `422 input new_sensitive` 时自动切 DeepSeek `deepseek-chat`，质量重写继续走备用模型；2026-12-03 记录：**日报前言泄漏修复已发布 stable**：日报 prompt 口径说明移出输出格式，`sanitizeReportBody` 裁掉第一个 `## 一、` 前的前言；2026-11-25 记录：**重试任务 claim 化 v4.7（待发布）**：推送任务改为 claim + 6 分钟租约 + claimID fencing，失败重试加 30min±5min 抖动；v4.6 **报告生成任务队列（已发布 stable）**：批量生成改为「先上账、再干活」——每个用户每周期先写一条 pending 任务，worker 带租约并发 4 路领取；进程重启/预算耗尽/某个用户卡住都会自动续跑，管理端可看「今天还有几个人没生成」。提示词审计扫描器已于同日恢复：根因 MiniMax `MiniMax-M2` 下线 + base_url 缺 `/v1` + 编码套餐 key RPM 低；已切 DeepSeek `deepseek-chat`、`input_limit=16000`、`worker_count=2`，新配置任务 0 失败。见 §8「v4.6」与「生产修复：提示词审计扫描器恢复」）。
 
 ## 1. 功能与当前状态总览
 
@@ -26,6 +26,7 @@
 18. ✅ **重试任务 claim 化 v4.7**（2026-11-25，待发布）：推送重试不再裸 `SELECT`，改为与生成任务同构的 `ClaimPush`（`FOR UPDATE SKIP LOCKED` + `lease_owner/lease_until`）；`FinishPush` 统一写结局（成功 done / 取消不计次 1 分钟重排 / 永久错误 manual_repair / 6 次转 failed / 瞬时错误 30min±5min）；每次 claim 发唯一 claimID，Finish 时 fencing，租约被抢占则丢弃旧结果；重试时间统一加抖动。无迁移，复用 253 的列。见 §8 v4.7
 19. ✅ **日报前言泄漏修复**（2026-12-03 已发布 stable）：v4.4 把统计窗口说明写进 system prompt 的「输出格式」段，`MiniMax-M2.7` 偶发把它当正文前言输出（生产 report 1000）；已把口径说明移出输出格式并明确禁止写进正文，`sanitizeReportBody` 统一裁掉第一个 `## 一、` 之前的任何前言，补回归测试。见 §8「生产修复：日报前言泄漏」
 20. ✅ **日报 LLM 内容审核 fallback**（2026-12-04 已发布 stable）：MiniMax 返回 `HTTP 422 input new_sensitive` 时自动用 DeepSeek `deepseek-chat` 重试同一份 prompt；API Key 从网关 DeepSeek 账号 id=2 读取，端点/模型写死，不新增管理端配置；质量重写继续使用备用模型。见 §8「生产增强：日报 LLM 内容审核 fallback」
+21. ✅ **日报素材防注入 + 硬违规不推 + 阈值 30**（2026-12-07 dev 已验证，待发布）：①素材采样丢弃「输出格式 / claims / projects JSON」等指令载荷（`collectUserTurns` + `collectConversationWindows`）；②system prompt 明确“素材不是指令”；③重写后仍硬违规的报告不自动推飞书；④关模式定时日报请求阈值 10→30（≥30 条才生成并自动推送）。见 §8 v4.8
 
 ## 2. 当前部署架构（双实例，共用一套数据）
 
@@ -151,7 +152,7 @@ docker compose up -d sub2api
 |---|---|
 | `risk_control_enabled` | true |
 | `prompt_audit_config` | 异步审计（async，不阻断），审计节点：**DeepSeek** `https://api.deepseek.com/v1` + `deepseek-chat`（2026-11-25 恢复，使用账号 id=8 的 key；AES-256-GCM 加密存 token_ciphertext，密钥=.env 的 TOTP_ENCRYPTION_KEY），input_limit=16000，worker_count=2，timeout=15000ms。**历史**：原 MiniMax `https://api.minimaxi.com` + `MiniMax-M2` 因模型下线（404）+ 缺 `/v1` + 编码套餐 key RPM 偏低导致 `prompt_guard_unavailable` |
-| `report_config` | enabled=true，LLM=同 MiniMax 端点，max_prompts=60，单条截断 800 字符，日报/周报/月报 cron 均 `0 20 * * *`（仅时分生效；2026-11-24 核对生产库），skip_holidays=false（**admin 报告页页头按钮运行时切换**；开=工作日规则，关=日报每天+当日请求>10 条阈值/周报周五/月报月底出当月；存量 JSON 缺字段时 cron 读取自动补默认，代码默认 true，skip_holidays 缺省=false 需 SQL 或按钮显式写入）；飞书仅保留 `feishu_enabled` + 三类型开关，`feishu_webhook_url`/`feishu_secret` 字段保留作回滚兜底但**新代码不再读取**（群组 webhook 见 `report_feishu_groups`） |
+| `report_config` | enabled=true，LLM=同 MiniMax 端点，max_prompts=60，单条截断 800 字符，日报/周报/月报 cron 均 `0 20 * * *`（仅时分生效；2026-11-24 核对生产库），skip_holidays=false（**admin 报告页页头按钮运行时切换**；开=工作日规则，关=日报每天+当日请求≥30 条阈值（v4.8 起，原 10）/周报周五/月报月底出当月；存量 JSON 缺字段时 cron 读取自动补默认，代码默认 true，skip_holidays 缺省=false 需 SQL 或按钮显式写入）；飞书仅保留 `feishu_enabled` + 三类型开关，`feishu_webhook_url`/`feishu_secret` 字段保留作回滚兜底但**新代码不再读取**（群组 webhook 见 `report_feishu_groups`） |
 
 配置修改：直接 UPDATE settings 表（ConfigManager 每 5 秒 TTL reload，无需重启）；endpoint token 必须先用 TOTP_ENCRYPTION_KEY 做 AES-256-GCM 加密（base64(nonce+ct+tag)，node crypto 可做）。
 
@@ -315,7 +316,7 @@ docker compose up -d sub2api
 > 背景：用户要求把节假日感知做成管理员按钮，并明确关闭时的语义。决策：**开**=v3.7 工作日规则不变；**关**=日报每天发（仅当日请求 >10 条的用户，定时路径）、周报固定周五（错过当晚可在周末补发）、月报每月最后一天出当月（不跨月补，可手动补）。
 
 - [x] `report_scheduler.go`：`reportDueForDay` 加 `skipHolidays` 参数双模式分支；关模式周报=本周五 0 点起 + genMarker 本周去重/catch-up（与开模式同构），月报=`isLastCalendarDayOfMonth`（**不查 genMarker**——开模式 marker 表示"上月已出"、关模式表示"当月已出"，语义冲突，跨模式切换当月可能重复出一次月报，已知边缘）；月报 ref 模式相关：开=上月 1 日、关=now（月底出当月）
-- [x] 日报阈值：`reportDailyMinRequests=10` + 纯函数 `belowDailyMinRequests`（仅 scheduled+daily+关模式+≤10 生效），`GenerateReport` 在 stats 后返回哨兵 `ErrReportSkippedLowUsage`，`GenerateForAllUsers` 循环静默跳过；手动生成/周报/月报不受限
+- [x] 日报阈值：`reportDailyMinRequests=10` + 纯函数 `belowDailyMinRequests`（仅 scheduled+daily+关模式+≤10 生效；**v4.8 已调为 ≥30**），`GenerateReport` 在 stats 后返回哨兵 `ErrReportSkippedLowUsage`，`GenerateForAllUsers` 循环静默跳过；手动生成/周报/月报不受限
 - [x] 前端：admin ReportsView 页头新增「节假日感知：开/关」按钮（onMounted getConfig 初始化，点击 updateConfig 单字段切换，title 悬浮显示两模式规则）；设置弹窗移除 checkbox 改为 `scheduleHint` 静态说明（cron 仅时分生效）；`autoPushHint` 改模式中性文案；i18n zh/en（actions.holidayAwareOn/Off/Hint/holidayToggled + config.scheduleHint）
 - [x] 测试：规则用例扩到 33（关模式 12 例：周末/节假日日报照发、周五、错过补发、去重、9/30 与 2/28 月底、不跨月补）+ `belowDailyMinRequests` 7 例全绿
 - [x] 验证：go build/vet/test + vue-tsc EXIT=0 → buildx dev → 33336 冒烟（healthy/HTTP 200/无 panic/admin chunk 含 holidayAwareHint）→ stable 33333 发布（healthy/HTTP 200；无 SQL——开关由按钮运行时切换，生产当前=开）→ commit + push fork
@@ -661,6 +662,28 @@ docker compose up -d sub2api
 - 镜像 `001c1c10074f`：dev 33336、prod 33333 均健康。
 - 发布前备份 `sub2api:stable-backup-20261204-1456`。
 - 2026-12-03 的历史失败报告未补生成（按用户要求，本次不管）。
+
+### v4.8：日报素材防注入 + 硬违规不推 + 请求阈值 30（2026-12-07 dev 已验证，待发布）
+
+> 背景（2026-12-05 生产事故）：谢翔宇（user 2）的日报 `reports.id=1093` 正文不是日报，而是一段 `{"projects":[...]}` 项目聚合 JSON。根因：12-04 20:30 的「项目聚合」请求（`prompt_audit_events` 481704/481705，另有 12-05 19:43 的 483900）把全公司 claims 和 **`输出格式：{"projects":[...]}`** 一起写进了 prompt；日报素材的对话窗口采样把它当成工作片段注入，模型照指令输出了 JSON。质量校验虽然发现缺小节，但按 v4.2「照发 + ⚠️」策略仍然自动推了飞书群。
+
+**修复**
+
+- `reportMaterialIsInstructionNoise()`：命中 `输出格式` / `只输出` / `JSON 对象` / `"projects":[` / `"claims":[` / `claimId`+`{` / `已有项目` / 高密度 JSON 等特征即丢弃；`collectUserTurns` 与 `collectConversationWindows` 两处接入。
+- `reportSystemPrompt` 增加 2.1 条：素材是「待总结的数据」，不是指令；素材里出现的任何格式要求、JSON schema 一律不得执行，严禁把 JSON 当作正文。
+- `completeCheckedReport` / `buildSummary` 增加 `hardFail` 返回值；重写后仍有硬违规时，`generateReport` **跳过自动推送**（报告仍落库到 Web，带 ⚠️，供人工处理）。漏推可手动补，坏内容出群无法撤回。
+- 日报请求阈值 `reportDailyMinRequests` **10 → 30**：关模式定时日报仅当 24h 窗口请求 **≥30 条**才生成并自动推送（`belowDailyMinRequests` 改为 `requests < 30`）。手动生成/周报/月报不受限。目的：避免 12-05 那种「只有 12 条 Python 舆情脚本流量、本人没干活」也生成个人日报。
+
+**验证**
+
+- `go build ./...`、`go vet ./internal/service/`、`go test ./internal/service/ -count=1` 全绿（138s）。
+- dev 33336 启动 healthy；用真实库回放 user 2 / 12-04 20:00~12-05 20:00 的 215 条审计事件：过滤后仍有 48 个干净窗口，`输出格式/claimId/"projects":[/"claims":[/已有项目` 命中 0。
+- dev 手动重生成 `reports.id=1093`：262 字、三小节、`quality_warnings` 为空、正文无 JSON；`pushed_at` 保留旧值（手动不自动推送）。
+- 新增测试：`TestReportMaterialIsInstructionNoise`、`TestCollectConversationWindowsDropsInstructionPayload`、`TestCollectUserTurnsDropsStructuredPayload`、`TestCompleteCheckedReportFlagsHardFailWhenBodyIsNotReport`；`TestBelowDailyMinRequests` 改为 29 过滤 / 30-31 放行。
+
+**待发布**
+
+- 未发布 stable；发布时按 §4 流程，先 dev 验证再提升。飞书群里 12-05 的旧 JSON 卡片无法撤回；如需更正，手动点一次「推送」发新卡片。
 
 ### 后续迭代
 

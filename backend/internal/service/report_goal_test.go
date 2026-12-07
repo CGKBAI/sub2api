@@ -91,7 +91,7 @@ func runGoalBuildSummary(t *testing.T, reportType, goal string) (sys, user strin
 	end := start.Add(24 * time.Hour)
 	stats := ReportStats{Requests: 5}
 	windows := reportWindows{Start: start, End: end, ReportStart: start, ReportEnd: end}
-	if _, _, err := svc.buildSummary(context.Background(), cfg, reportType, windows, 9, "测试用户", &stats); err != nil {
+	if _, _, _, err := svc.buildSummary(context.Background(), cfg, reportType, windows, 9, "测试用户", &stats); err != nil {
 		t.Fatalf("buildSummary: %v", err)
 	}
 	for _, m := range captured {

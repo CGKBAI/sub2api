@@ -77,7 +77,7 @@ func TestReportDueForDay(t *testing.T) {
 	}
 }
 
-// 关模式定时日报的请求阈值过滤（>reportDailyMinRequests 才生成）。
+// 关模式定时日报的请求阈值过滤（≥reportDailyMinRequests 才生成）。
 func TestBelowDailyMinRequests(t *testing.T) {
 	cases := []struct {
 		name     string
@@ -87,8 +87,9 @@ func TestBelowDailyMinRequests(t *testing.T) {
 		requests int64
 		want     bool
 	}{
-		{"关模式定时10条以下过滤", "daily", ReportTriggerScheduled, false, 10, true},
-		{"关模式定时11条放行", "daily", ReportTriggerScheduled, false, 11, false},
+		{"关模式定时29条过滤", "daily", ReportTriggerScheduled, false, 29, true},
+		{"关模式定时30条放行", "daily", ReportTriggerScheduled, false, 30, false},
+		{"关模式定时31条放行", "daily", ReportTriggerScheduled, false, 31, false},
 		{"关模式定时0条过滤", "daily", ReportTriggerScheduled, false, 0, true},
 		{"开模式不受阈值限制", "daily", ReportTriggerScheduled, true, 3, false},
 		{"手动生成不受阈值限制", "daily", ReportTriggerManual, false, 2, false},

@@ -64,7 +64,7 @@ func TestCompleteCheckedReportFallsBackOnInputSensitive(t *testing.T) {
 	defer fallback.Close()
 
 	svc := newFallbackTestService(fallback.URL)
-	body, warnings, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
+	body, warnings, hardFail, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
 		BaseURL: primary.URL,
 		APIKey:  "primary-key",
 		Model:   "MiniMax-M2.7",
@@ -77,6 +77,9 @@ func TestCompleteCheckedReportFallsBackOnInputSensitive(t *testing.T) {
 	}
 	if len(warnings) != 0 {
 		t.Fatalf("warnings = %v, want none", warnings)
+	}
+	if hardFail {
+		t.Fatal("valid body should not be a hard quality failure")
 	}
 	if primaryCalls != 1 || fallbackCalls != 1 {
 		t.Fatalf("calls primary=%d fallback=%d, want 1/1", primaryCalls, fallbackCalls)
@@ -98,7 +101,7 @@ func TestCompleteCheckedReportDoesNotFallbackOnOther422(t *testing.T) {
 	defer fallback.Close()
 
 	svc := newFallbackTestService(fallback.URL)
-	_, _, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
+	_, _, _, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
 		BaseURL: primary.URL,
 		APIKey:  "primary-key",
 		Model:   "MiniMax-M2.7",
@@ -130,7 +133,7 @@ func TestCompleteCheckedReportQualityRetryStaysOnFallback(t *testing.T) {
 	defer fallback.Close()
 
 	svc := newFallbackTestService(fallback.URL)
-	body, _, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
+	body, _, _, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
 		BaseURL: primary.URL,
 		APIKey:  "primary-key",
 		Model:   "MiniMax-M2.7",
@@ -143,5 +146,31 @@ func TestCompleteCheckedReportQualityRetryStaysOnFallback(t *testing.T) {
 	}
 	if primaryCalls != 1 || fallbackCalls != 2 {
 		t.Fatalf("calls primary=%d fallback=%d, want 1/2", primaryCalls, fallbackCalls)
+	}
+}
+
+func TestCompleteCheckedReportFlagsHardFailWhenBodyIsNotReport(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		writeReportLLMBody(t, w, `{"projects":[{"name":"AI抗体工程平台"}]}`)
+	}))
+	defer srv.Close()
+
+	svc := newFallbackTestService(srv.URL)
+	body, warnings, hardFail, err := svc.completeCheckedReport(context.Background(), &ReportLLMConfig{
+		BaseURL: srv.URL,
+		APIKey:  "k",
+		Model:   "m",
+	}, "system", "user", ReportTypeDaily, false)
+	if err != nil {
+		t.Fatalf("completeCheckedReport: %v", err)
+	}
+	if body == "" {
+		t.Fatal("body should be returned for manual review")
+	}
+	if !hardFail {
+		t.Fatal("non-report body should be flagged as hard failure")
+	}
+	if len(warnings) == 0 {
+		t.Fatal("warnings should describe the hard failure")
 	}
 }
